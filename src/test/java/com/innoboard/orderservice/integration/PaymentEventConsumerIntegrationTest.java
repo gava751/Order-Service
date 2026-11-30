@@ -7,7 +7,6 @@ import com.innoboard.orderservice.repository.OrderRepository;
 import java.math.BigDecimal;
 import java.time.Duration;
 import java.util.Properties;
-import java.util.UUID;
 import java.util.function.Supplier;
 import org.apache.kafka.clients.producer.KafkaProducer;
 import org.apache.kafka.clients.producer.Producer;
