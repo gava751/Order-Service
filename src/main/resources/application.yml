@@ -21,6 +21,14 @@ spring:
   liquibase:
     change-log: classpath:db/changelog/master.yaml
 
+  kafka:
+    bootstrap-servers: ${KAFKA_BOOTSTRAP_SERVERS:localhost:9092}
+    consumer:
+      group-id: order-service
+      auto-offset-reset: earliest
+      key-deserializer: org.apache.kafka.common.serialization.StringDeserializer
+      value-deserializer: org.apache.kafka.common.serialization.StringDeserializer
+
   cloud:
     circuitbreaker:
       resilience4j:
@@ -32,6 +40,9 @@ server:
 app:
   internal:
     token: ${INTERNAL_SERVICE_TOKEN}
+  kafka:
+    topics:
+      payment-events: ${PAYMENT_EVENTS_TOPIC:payment-events}
   services:
     user-url: ${USER_SERVICE_URL:http://localhost:8082}
     connect-timeout: ${USER_SERVICE_CONNECT_TIMEOUT:2s}

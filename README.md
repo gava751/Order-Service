@@ -53,6 +53,8 @@ Local values live in an ignored `.env` (see `.env.example`):
 | `USER_SERVICE_CONNECT_TIMEOUT` | `2s`                                        | User Service connect timeout                       |
 | `USER_SERVICE_READ_TIMEOUT`    | `5s`                                        | User Service read timeout                          |
 | `INTERNAL_SERVICE_TOKEN` | — (no default, required)                          | Shared internal token, must match User Service     |
+| `KAFKA_BOOTSTRAP_SERVERS` | `localhost:9092`                                   | Kafka brokers for CREATE_PAYMENT consumer          |
+| `PAYMENT_EVENTS_TOPIC` | `payment-events`                                       | Topic consumed from Payment Service                |
 | `POSTGRES_USER`         | — (no default, required)                           | Postgres user for docker compose                   |
 | `POSTGRES_PASSWORD`     | — (no default, required)                           | Postgres password for docker compose               |
 | `POSTGRES_DB`           | — (no default, required)                           | Postgres database for docker compose               |
@@ -76,6 +78,15 @@ export JAVA_HOME="C:/Users/gava751/.jdks/temurin-25.0.4.1"
 cp .env.example .env
 docker compose up -d --build
 ```
+
+## Kafka consumer
+
+Order Service listens to the `payment-events` topic published by Payment
+Service. A `PAYMENT_COMPLETED` event (explicit `type: PAYMENT_COMPLETED`, sent
+after the payment reached a final state) with status `SUCCESS` moves a `NEW`
+order to `PAID`; `FAILED` moves it to `CANCELLED`. Records with unknown type,
+missing orders, already processed orders, unknown statuses or unparseable
+payloads are skipped with a log entry.
 
 Liquibase applies the changelogs on app startup; the User Service
 (`USER_SERVICE_URL`, default `http://host.docker.internal:8082`) must be
