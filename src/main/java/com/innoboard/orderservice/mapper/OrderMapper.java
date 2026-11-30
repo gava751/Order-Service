@@ -1,7 +1,6 @@
 package com.innoboard.orderservice.mapper;
 
 import com.innoboard.orderservice.domain.OrderEntity;
-import com.innoboard.orderservice.dto.CreateOrderRequest;
 import com.innoboard.orderservice.dto.OrderResponse;
 import com.innoboard.orderservice.dto.UserInfoResponse;
 import org.mapstruct.Mapper;
@@ -13,14 +12,6 @@ import org.mapstruct.ReportingPolicy;
         unmappedTargetPolicy = ReportingPolicy.ERROR,
         uses = OrderItemMapper.class)
 public interface OrderMapper {
-
-    @Mapping(target = "id", ignore = true)
-    @Mapping(target = "userId", ignore = true)
-    @Mapping(target = "status", ignore = true)
-    @Mapping(target = "totalPrice", ignore = true)
-    @Mapping(target = "deleted", ignore = true)
-    @Mapping(target = "orderItems", ignore = true)
-    OrderEntity toEntity(CreateOrderRequest request);
 
     @Mapping(target = "id", source = "order.id")
     @Mapping(target = "status", source = "order.status")

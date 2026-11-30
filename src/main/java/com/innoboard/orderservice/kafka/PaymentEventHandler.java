@@ -24,7 +24,7 @@ public class PaymentEventHandler {
             log.warn("PaymentCompletedEvent skipped: invalid orderId '{}'", event.orderId());
             return;
         }
-        OrderEntity order = orderRepository.findByIdAndDeletedFalse(orderId).orElse(null);
+        OrderEntity order = orderRepository.findById(orderId).orElse(null);
         if (order == null) {
             log.warn("PaymentCompletedEvent skipped: order {} not found", event.orderId());
             return;

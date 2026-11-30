@@ -12,12 +12,9 @@ import java.time.Duration;
 @Configuration
 public class UserClientConfig {
 
-    public static final String INTERNAL_TOKEN_HEADER = "X-Internal-Token";
-
     @Bean
     public RestClient userRestClient(
             @Value("${app.services.user-url}") String userUrl,
-            @Value("${app.internal.token}") String internalToken,
             @Value("${app.services.connect-timeout}") Duration connectTimeout,
             @Value("${app.services.read-timeout}") Duration readTimeout) {
         HttpClient httpClient = HttpClient.newBuilder()
@@ -27,7 +24,6 @@ public class UserClientConfig {
         requestFactory.setReadTimeout(readTimeout);
         return RestClient.builder()
                 .baseUrl(userUrl)
-                .defaultHeader(INTERNAL_TOKEN_HEADER, internalToken)
                 .requestFactory(requestFactory)
                 .build();
     }

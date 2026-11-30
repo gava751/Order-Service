@@ -4,13 +4,15 @@ import com.innoboard.orderservice.dto.UserInfoResponse;
 import com.innoboard.orderservice.exception.UserNotFoundException;
 import com.innoboard.orderservice.exception.UserServiceUnavailableException;
 import org.springframework.cloud.client.circuitbreaker.CircuitBreakerFactory;
+import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
+import org.springframework.security.core.context.SecurityContextHolder;
+import org.springframework.security.oauth2.server.resource.authentication.JwtAuthenticationToken;
 import org.springframework.stereotype.Component;
 import org.springframework.web.client.RestClient;
 import org.springframework.web.client.RestClientResponseException;
 
 import java.util.concurrent.ExecutionException;
-import java.util.function.Supplier;
 
 @Component
 public class UserClient {
@@ -24,37 +26,44 @@ public class UserClient {
     }
 
     public UserInfoResponse getUserById(Long id) {
-        return runWithCircuitBreaker(() -> execute(
-                () -> userRestClient.get()
-                        .uri("/internal/users/{id}", id)
-                        .retrieve()
-                        .body(UserInfoResponse.class)));
-    }
-
-    public UserInfoResponse getUserByEmail(String email) {
-        return runWithCircuitBreaker(() -> execute(
-                () -> userRestClient.get()
-                        .uri(uriBuilder -> uriBuilder.path("/internal/users/by-email")
-                                .queryParam("email", email)
-                                .build())
-                        .retrieve()
-                        .body(UserInfoResponse.class)));
-    }
-
-    private UserInfoResponse runWithCircuitBreaker(Supplier<UserInfoResponse> call) {
+        String bearerToken = currentBearerToken();
+        if (bearerToken == null) {
+            throw new UserServiceUnavailableException();
+        }
         return circuitBreakerFactory.create(UserCircuitBreakerConfig.USER_SERVICE_CIRCUIT_BREAKER)
-                .run(call, this::onFailure);
+                .run(() -> toUserInfo(fetch(id, bearerToken)), this::onFailure);
     }
 
-    private UserInfoResponse execute(Supplier<UserInfoResponse> call) {
+    private String currentBearerToken() {
+        if (SecurityContextHolder.getContext().getAuthentication()
+                instanceof JwtAuthenticationToken jwtAuth) {
+            return "Bearer " + jwtAuth.getToken().getTokenValue();
+        }
+        return null;
+    }
+
+    private UserResponse fetch(Long id, String bearerToken) {
         try {
-            return call.get();
+            UserResponse response = userRestClient.get()
+                    .uri("/api/users/{id}", id)
+                    .header(HttpHeaders.AUTHORIZATION, bearerToken)
+                    .retrieve()
+                    .body(UserResponse.class);
+            if (response == null) {
+                throw new UserServiceUnavailableException();
+            }
+            return response;
         } catch (RestClientResponseException e) {
             if (e.getStatusCode() == HttpStatus.NOT_FOUND) {
                 throw new UserNotFoundException("User not found in User Service");
             }
             throw e;
         }
+    }
+
+    private UserInfoResponse toUserInfo(UserResponse response) {
+        return new UserInfoResponse(response.id(), response.name(), response.surname(),
+                response.birthDate(), response.email(), response.active(), true);
     }
 
     private UserInfoResponse onFailure(Throwable throwable) {

@@ -12,8 +12,11 @@ public final class OrderSpecifications {
     private OrderSpecifications() {
     }
 
-    public static Specification<OrderEntity> notDeleted() {
-        return (root, query, cb) -> cb.isFalse(root.get("deleted"));
+    public static Specification<OrderEntity> hasUserId(Long userId) {
+        return (root, query, cb) ->
+                userId == null
+                        ? cb.conjunction()
+                        : cb.equal(root.get("userId"), userId);
     }
 
     public static Specification<OrderEntity> hasStatusIn(Collection<OrderStatus> statuses) {

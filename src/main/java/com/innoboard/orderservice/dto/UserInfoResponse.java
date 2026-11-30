@@ -8,6 +8,11 @@ public record UserInfoResponse(
         String surname,
         LocalDate birthDate,
         String email,
-        Boolean active
+        Boolean active,
+        boolean userInfoAvailable
 ) {
+
+    public static UserInfoResponse unavailable(Long id) {
+        return new UserInfoResponse(id, null, null, null, null, null, false);
+    }
 }

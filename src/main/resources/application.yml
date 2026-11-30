@@ -5,6 +5,17 @@ spring:
   application:
     name: order-service
 
+  security:
+    oauth2:
+      resourceserver:
+        jwt:
+          jwk-set-uri: ${AUTH_SERVICE_URL:http://localhost:8081}/.well-known/jwks.json
+
+  data:
+    redis:
+      host: ${REDIS_HOST:localhost}
+      port: ${REDIS_PORT:6380}
+
   datasource:
     username: ${DB_USERNAME}
     password: ${DB_PASSWORD}
@@ -22,7 +33,7 @@ spring:
     change-log: classpath:db/changelog/master.yaml
 
   kafka:
-    bootstrap-servers: ${KAFKA_BOOTSTRAP_SERVERS:localhost:9092}
+    bootstrap-servers: ${KAFKA_BOOTSTRAP_SERVERS:localhost:29092}
     consumer:
       group-id: order-service
       auto-offset-reset: earliest
@@ -38,8 +49,6 @@ server:
   port: ${SERVER_PORT:8083}
 
 app:
-  internal:
-    token: ${INTERNAL_SERVICE_TOKEN}
   kafka:
     topics:
       payment-events: ${PAYMENT_EVENTS_TOPIC:payment-events}

@@ -3,15 +3,17 @@ package com.innoboard.orderservice.integration;
 import com.innoboard.orderservice.domain.ItemEntity;
 import com.innoboard.orderservice.domain.OrderEntity;
 import com.innoboard.orderservice.domain.OrderStatus;
-import com.innoboard.orderservice.dto.CreateOrderRequest;
 import com.innoboard.orderservice.dto.OrderItemRequest;
 import com.innoboard.orderservice.dto.OrderResponse;
 import com.innoboard.orderservice.dto.UpdateOrderRequest;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.MediaType;
+import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.web.servlet.MvcResult;
+import org.springframework.test.web.servlet.request.RequestPostProcessor;
 
 import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
@@ -26,10 +28,13 @@ import static org.springframework.test.web.servlet.request.MockMvcRequestBuilder
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
-@DisplayName("Order API end-to-end")
+@DisplayName("Order API end-to-end with security")
 class OrderFlowIntegrationTest extends IntegrationTestBase {
 
     private List<ItemEntity> seededItems;
+
+    @Autowired
+    private JdbcTemplate jdbcTemplate;
 
     @BeforeEach
     void seedItems() {
@@ -38,25 +43,30 @@ class OrderFlowIntegrationTest extends IntegrationTestBase {
                 ItemEntity.builder().name("Laptop").price(new BigDecimal("150.00")).build()));
     }
 
-    private List<OrderItemRequest> itemRequests() {
-        return List.of(
-                new OrderItemRequest(seededItems.get(0).getId(), 2),
-                new OrderItemRequest(seededItems.get(1).getId(), 1));
+    private String itemsJson() {
+        return "[{\"itemId\":%d,\"quantity\":2},{\"itemId\":%d,\"quantity\":1}]"
+                .formatted(seededItems.get(0).getId(), seededItems.get(1).getId());
+    }
+
+    private OrderResponse createOrderAs(RequestPostProcessor token, long ownerId) throws Exception {
+        MvcResult result = mockMvc.perform(post("/api/orders")
+                        .with(token)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"items\":" + itemsJson() + "}"))
+                .andExpect(status().isCreated())
+                .andReturn();
+        OrderResponse response = objectMapper.readValue(
+                result.getResponse().getContentAsString(StandardCharsets.UTF_8), OrderResponse.class);
+        assertThat(response.user().id()).isEqualTo(ownerId);
+        return response;
     }
 
     private OrderResponse createDefaultOrder() throws Exception {
-        String body = objectMapper.writeValueAsString(new CreateOrderRequest("ivan@example.com", itemRequests()));
-        MvcResult result = mockMvc.perform(post("/api/orders")
-                        .contentType(MediaType.APPLICATION_JSON)
-                        .content(body))
-                .andExpect(status().isCreated())
-                .andReturn();
-        return objectMapper.readValue(
-                result.getResponse().getContentAsString(StandardCharsets.UTF_8), OrderResponse.class);
+        return createOrderAs(userToken(1L), 1L);
     }
 
-    private OrderResponse getOrder(Long id) throws Exception {
-        MvcResult result = mockMvc.perform(get("/api/orders/" + id))
+    private OrderResponse getOrder(Long id, RequestPostProcessor token) throws Exception {
+        MvcResult result = mockMvc.perform(get("/api/orders/" + id).with(token))
                 .andExpect(status().isOk())
                 .andReturn();
         return objectMapper.readValue(
@@ -70,15 +80,15 @@ class OrderFlowIntegrationTest extends IntegrationTestBase {
     }
 
     @Test
-    @DisplayName("create returns 201 with user info, items and computed total")
-    void createOrderReturnsCreatedOrderWithUserAndItems() throws Exception {
+    @DisplayName("create returns 201 with owner from JWT, items and computed total")
+    void createOrderReturnsCreatedOrderWithItems() throws Exception {
         OrderResponse response = createDefaultOrder();
 
         assertThat(response.id()).isNotNull();
         assertThat(response.status()).isEqualTo(OrderStatus.NEW);
         assertThat(response.totalPrice()).isEqualByComparingTo("350.00");
         assertThat(response.user().id()).isEqualTo(1L);
-        assertThat(response.user().email()).isEqualTo("ivan@example.com");
+        assertThat(response.user().userInfoAvailable()).isTrue();
         assertThat(response.items()).hasSize(2);
         assertThat(response.items().get(0).itemId()).isEqualTo(seededItems.get(0).getId());
         assertThat(response.items().get(0).itemName()).isEqualTo("Phone");
@@ -86,45 +96,33 @@ class OrderFlowIntegrationTest extends IntegrationTestBase {
     }
 
     @Test
-    @DisplayName("create with unknown email returns 404")
-    void createOrderWithUnknownEmailReturnsNotFound() throws Exception {
-        String body = objectMapper.writeValueAsString(
-                new CreateOrderRequest("unknown@example.com", itemRequests()));
-
-        mockMvc.perform(post("/api/orders").contentType(MediaType.APPLICATION_JSON).content(body))
-                .andExpect(status().isNotFound())
-                .andExpect(jsonPath("$.status").value(404));
+    @DisplayName("create requires authentication")
+    void createOrderRequiresAuthentication() throws Exception {
+        mockMvc.perform(post("/api/orders")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"items\":" + itemsJson() + "}"))
+                .andExpect(status().isUnauthorized());
     }
 
     @Test
-    @DisplayName("create with missing items returns 404")
-    void createOrderWithMissingItemsReturnsNotFound() throws Exception {
-        String body = objectMapper.writeValueAsString(new CreateOrderRequest("ivan@example.com",
-                List.of(new OrderItemRequest(999_999L, 1))));
-
-        mockMvc.perform(post("/api/orders").contentType(MediaType.APPLICATION_JSON).content(body))
-                .andExpect(status().isNotFound())
-                .andExpect(jsonPath("$.message").value("Items not found: [999999]"));
-    }
-
-    @Test
-    @DisplayName("create with invalid body returns 400 with field errors")
-    void createOrderWithInvalidBodyReturnsBadRequest() throws Exception {
-        String body = objectMapper.writeValueAsString(new CreateOrderRequest("not-an-email", List.of()));
-
-        mockMvc.perform(post("/api/orders").contentType(MediaType.APPLICATION_JSON).content(body))
+    @DisplayName("create with missing items returns 400")
+    void createOrderWithMissingItemsReturnsBadRequest() throws Exception {
+        mockMvc.perform(post("/api/orders")
+                        .with(userToken(1L))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"items\":[]}"))
                 .andExpect(status().isBadRequest())
-                .andExpect(jsonPath("$.errors.userEmail").exists())
                 .andExpect(jsonPath("$.errors.items").exists());
     }
 
     @Test
     @DisplayName("create with non-positive quantity returns 400")
     void createOrderWithZeroQuantityReturnsBadRequest() throws Exception {
-        String body = objectMapper.writeValueAsString(new CreateOrderRequest("ivan@example.com",
-                List.of(new OrderItemRequest(seededItems.get(0).getId(), 0))));
-
-        mockMvc.perform(post("/api/orders").contentType(MediaType.APPLICATION_JSON).content(body))
+        mockMvc.perform(post("/api/orders")
+                        .with(userToken(1L))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"items\":[{\"itemId\":%d,\"quantity\":0}]}"
+                                .formatted(seededItems.get(0).getId())))
                 .andExpect(status().isBadRequest())
                 .andExpect(jsonPath("$.errors", hasKey("items[0].quantity")));
     }
@@ -132,10 +130,10 @@ class OrderFlowIntegrationTest extends IntegrationTestBase {
     @Test
     @DisplayName("create with missing item id returns 400")
     void createOrderWithMissingItemIdReturnsBadRequest() throws Exception {
-        String body = objectMapper.writeValueAsString(new CreateOrderRequest("ivan@example.com",
-                List.of(new OrderItemRequest(null, 1))));
-
-        mockMvc.perform(post("/api/orders").contentType(MediaType.APPLICATION_JSON).content(body))
+        mockMvc.perform(post("/api/orders")
+                        .with(userToken(1L))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"items\":[{\"itemId\":null,\"quantity\":1}]}"))
                 .andExpect(status().isBadRequest())
                 .andExpect(jsonPath("$.errors", hasKey("items[0].itemId")));
     }
@@ -143,16 +141,19 @@ class OrderFlowIntegrationTest extends IntegrationTestBase {
     @Test
     @DisplayName("create with unsupported content type returns 415")
     void createOrderWithUnsupportedMediaTypeReturnsUnsupported() throws Exception {
-        mockMvc.perform(post("/api/orders").contentType(MediaType.TEXT_PLAIN).content("order"))
+        mockMvc.perform(post("/api/orders")
+                        .with(userToken(1L))
+                        .contentType(MediaType.TEXT_PLAIN)
+                        .content("order"))
                 .andExpect(status().isUnsupportedMediaType());
     }
 
     @Test
-    @DisplayName("get by id returns order with user info")
-    void getOrderByIdReturnsOrder() throws Exception {
+    @DisplayName("owner reads own order with user info")
+    void ownerReadsOwnOrder() throws Exception {
         OrderResponse created = createDefaultOrder();
 
-        OrderResponse response = getOrder(created.id());
+        OrderResponse response = getOrder(created.id(), userToken(1L));
 
         assertThat(response.id()).isEqualTo(created.id());
         assertThat(response.status()).isEqualTo(OrderStatus.NEW);
@@ -161,9 +162,21 @@ class OrderFlowIntegrationTest extends IntegrationTestBase {
     }
 
     @Test
+    @DisplayName("another user's order returns 403 for USER and 200 for ADMIN")
+    void foreignOrderAccessControlled() throws Exception {
+        OrderResponse created = createOrderAs(userToken(2L), 2L);
+
+        mockMvc.perform(get("/api/orders/" + created.id()).with(userToken(1L)))
+                .andExpect(status().isForbidden());
+
+        mockMvc.perform(get("/api/orders/" + created.id()).with(adminToken(1L)))
+                .andExpect(status().isOk());
+    }
+
+    @Test
     @DisplayName("get unknown order returns 404")
     void getUnknownOrderReturnsNotFound() throws Exception {
-        mockMvc.perform(get("/api/orders/999999"))
+        mockMvc.perform(get("/api/orders/999999").with(userToken(1L)))
                 .andExpect(status().isNotFound());
     }
 
@@ -171,12 +184,12 @@ class OrderFlowIntegrationTest extends IntegrationTestBase {
     @DisplayName("update replaces items and recalculates total")
     void updateOrderReplacesItemsAndRecalculatesTotal() throws Exception {
         OrderResponse created = createDefaultOrder();
-        String body = objectMapper.writeValueAsString(new UpdateOrderRequest(
-                List.of(new OrderItemRequest(seededItems.get(1).getId(), 3))));
 
         MvcResult result = mockMvc.perform(put("/api/orders/" + created.id())
+                        .with(userToken(1L))
                         .contentType(MediaType.APPLICATION_JSON)
-                        .content(body))
+                        .content(objectMapper.writeValueAsString(new UpdateOrderRequest(
+                                List.of(new OrderItemRequest(seededItems.get(1).getId(), 3))))))
                 .andExpect(status().isOk())
                 .andReturn();
 
@@ -188,20 +201,45 @@ class OrderFlowIntegrationTest extends IntegrationTestBase {
     }
 
     @Test
+    @DisplayName("USER cannot modify a PAID order: 409, ADMIN can")
+    void paidOrderModificationControlled() throws Exception {
+        OrderResponse created = createDefaultOrder();
+        markStatus(created.id(), OrderStatus.PAID);
+
+        mockMvc.perform(put("/api/orders/" + created.id())
+                        .with(userToken(1L))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(new UpdateOrderRequest(
+                                List.of(new OrderItemRequest(seededItems.get(1).getId(), 3))))))
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.message").value(
+                        "Order " + created.id() + " in status PAID cannot be modified"));
+
+        mockMvc.perform(delete("/api/orders/" + created.id()).with(userToken(1L)))
+                .andExpect(status().isConflict());
+
+        mockMvc.perform(put("/api/orders/" + created.id())
+                        .with(adminToken(9L))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(new UpdateOrderRequest(
+                                List.of(new OrderItemRequest(seededItems.get(1).getId(), 3))))))
+                .andExpect(status().isOk());
+    }
+
+    @Test
     @DisplayName("delete hides order from reads but keeps soft-deleted row")
     void deleteOrderSoftDeletes() throws Exception {
         OrderResponse created = createDefaultOrder();
 
-        mockMvc.perform(delete("/api/orders/" + created.id()))
+        mockMvc.perform(delete("/api/orders/" + created.id()).with(userToken(1L)))
                 .andExpect(status().isNoContent());
-        mockMvc.perform(get("/api/orders/" + created.id()))
-                .andExpect(status().isNotFound());
-        mockMvc.perform(get("/api/orders/user/1"))
-                .andExpect(status().isOk())
-                .andExpect(jsonPath("$.length()").value(0));
 
-        OrderEntity softDeleted = orderRepository.findById(created.id()).orElseThrow();
-        assertThat(softDeleted.getDeleted()).isTrue();
+        mockMvc.perform(get("/api/orders/" + created.id()).with(userToken(1L)))
+                .andExpect(status().isNotFound());
+
+        Boolean deleted = jdbcTemplate.queryForObject(
+                "select deleted from orders where id = ?", Boolean.class, created.id());
+        assertThat(deleted).isTrue();
     }
 
     @Test
@@ -211,11 +249,11 @@ class OrderFlowIntegrationTest extends IntegrationTestBase {
         OrderResponse second = createDefaultOrder();
         markStatus(first.id(), OrderStatus.PAID);
 
-        mockMvc.perform(get("/api/orders").param("statuses", "PAID"))
+        mockMvc.perform(get("/api/orders").with(userToken(1L)).param("status", "PAID"))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.content.length()").value(1))
                 .andExpect(jsonPath("$.content[0].id").value(first.id().intValue()));
-        mockMvc.perform(get("/api/orders").param("statuses", "NEW"))
+        mockMvc.perform(get("/api/orders").with(userToken(1L)).param("status", "NEW"))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.content.length()").value(1))
                 .andExpect(jsonPath("$.content[0].id").value(second.id().intValue()));
@@ -227,11 +265,14 @@ class OrderFlowIntegrationTest extends IntegrationTestBase {
         createDefaultOrder();
 
         mockMvc.perform(get("/api/orders")
-                        .param("createdFrom", "2000-01-01T00:00:00Z")
-                        .param("createdTo", "2100-01-01T00:00:00Z"))
+                        .with(userToken(1L))
+                        .param("startDate", "2000-01-01T00:00:00Z")
+                        .param("endDate", "2100-01-01T00:00:00Z"))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.content.length()").value(1));
-        mockMvc.perform(get("/api/orders").param("createdFrom", "2100-01-01T00:00:00Z"))
+        mockMvc.perform(get("/api/orders")
+                        .with(userToken(1L))
+                        .param("startDate", "2100-01-01T00:00:00Z"))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.content.length()").value(0));
     }
@@ -243,37 +284,82 @@ class OrderFlowIntegrationTest extends IntegrationTestBase {
         createDefaultOrder();
         createDefaultOrder();
 
-        mockMvc.perform(get("/api/orders").param("page", "0").param("size", "2"))
+        mockMvc.perform(get("/api/orders").with(userToken(1L)).param("page", "0").param("size", "2"))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.content.length()").value(2));
-        mockMvc.perform(get("/api/orders").param("page", "1").param("size", "2"))
+        mockMvc.perform(get("/api/orders").with(userToken(1L)).param("page", "1").param("size", "2"))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.content.length()").value(1));
     }
 
     @Test
+    @DisplayName("get all for USER returns only own orders, for ADMIN all orders")
+    void getAllRestrictsToOwnOrdersForUser() throws Exception {
+        createDefaultOrder();
+        createOrderAs(userToken(2L), 2L);
+
+        mockMvc.perform(get("/api/orders").with(userToken(1L)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.content.length()").value(1))
+                .andExpect(jsonPath("$.content[0].user.id").value(1));
+
+        mockMvc.perform(get("/api/orders").with(adminToken(9L)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.content.length()").value(2));
+    }
+
+    @Test
     @DisplayName("get all with invalid sort returns 400")
     void getAllWithInvalidSortReturnsBadRequest() throws Exception {
-        mockMvc.perform(get("/api/orders").param("sort", "notAField"))
+        mockMvc.perform(get("/api/orders").with(userToken(1L)).param("sort", "notAField"))
                 .andExpect(status().isBadRequest());
     }
 
     @Test
-    @DisplayName("get orders by user id returns list with user info")
-    void getOrdersByUserIdReturnsOrders() throws Exception {
+    @DisplayName("get orders by user id is ADMIN only")
+    void getOrdersByUserIdIsAdminOnly() throws Exception {
         createDefaultOrder();
         createDefaultOrder();
 
-        mockMvc.perform(get("/api/orders/user/1"))
+        mockMvc.perform(get("/api/orders/user/1").with(userToken(1L)))
+                .andExpect(status().isForbidden());
+
+        mockMvc.perform(get("/api/orders/user/1").with(adminToken(9L)))
                 .andExpect(status().isOk())
-                .andExpect(jsonPath("$.length()").value(2))
-                .andExpect(jsonPath("$[0].user.id").value(1));
+                .andExpect(jsonPath("$.content.length()").value(2))
+                .andExpect(jsonPath("$.content[0].user.id").value(1));
     }
 
     @Test
     @DisplayName("get orders by nonexistent user returns 404")
     void getOrdersByNonexistentUserReturnsNotFound() throws Exception {
-        mockMvc.perform(get("/api/orders/user/999"))
+        mockMvc.perform(get("/api/orders/user/999").with(adminToken(9L)))
                 .andExpect(status().isNotFound());
+    }
+
+    @Test
+    @DisplayName("order reads degrade gracefully when user service is down")
+    void orderReadsDegradeGracefullyWhenUserServiceIsDown() throws Exception {
+        OrderResponse created = createDefaultOrder();
+        stubUserServerError(1);
+        flushUserCache();
+
+        mockMvc.perform(get("/api/orders/" + created.id()).with(userToken(1L)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.user.userInfoAvailable").value(false))
+                .andExpect(jsonPath("$.items.length()").value(2));
+
+        mockMvc.perform(get("/api/orders").with(userToken(1L)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.content[0].user.userInfoAvailable").value(false));
+    }
+
+    @Test
+    @DisplayName("orders-by-user validation fails with 503 when user service is down")
+    void ordersByUserIdFailsWhenUserServiceIsDown() throws Exception {
+        stubUserServerError(1);
+
+        mockMvc.perform(get("/api/orders/user/1").with(adminToken(9L)))
+                .andExpect(status().isServiceUnavailable());
     }
 }

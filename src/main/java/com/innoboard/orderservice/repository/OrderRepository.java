@@ -14,17 +14,11 @@ import java.util.Optional;
 @Repository
 public interface OrderRepository extends JpaRepository<OrderEntity, Long>, JpaSpecificationExecutor<OrderEntity> {
 
-    Optional<OrderEntity> findByIdAndDeletedFalse(Long id);
-
     @Query("select o from OrderEntity o left join fetch o.orderItems oi left join fetch oi.item "
-            + "where o.id = :id and o.deleted = false")
-    Optional<OrderEntity> findWithItemsByIdAndDeletedFalse(@Param("id") Long id);
+            + "where o.id = :id")
+    Optional<OrderEntity> findWithItemsById(@Param("id") Long id);
 
     @Query("select distinct o from OrderEntity o left join fetch o.orderItems oi left join fetch oi.item "
-            + "where o.userId = :userId and o.deleted = false")
-    List<OrderEntity> findAllWithItemsByUserIdAndDeletedFalse(@Param("userId") Long userId);
-
-    @Query("select distinct o from OrderEntity o left join fetch o.orderItems oi left join fetch oi.item "
-            + "where o.id in :ids and o.deleted = false")
+            + "where o.id in :ids")
     List<OrderEntity> findAllWithItemsByIdIn(@Param("ids") Collection<Long> ids);
 }
