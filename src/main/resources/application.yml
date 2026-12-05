@@ -5,6 +5,17 @@ spring:
   application:
     name: order-service
 
+  security:
+    oauth2:
+      resourceserver:
+        jwt:
+          jwk-set-uri: ${AUTH_SERVICE_URL:http://localhost:8081}/.well-known/jwks.json
+
+  data:
+    redis:
+      host: ${REDIS_HOST:localhost}
+      port: ${REDIS_PORT:6380}
+
   datasource:
     username: ${DB_USERNAME}
     password: ${DB_PASSWORD}
@@ -21,8 +32,39 @@ spring:
   liquibase:
     change-log: classpath:db/changelog/master.yaml
 
+  kafka:
+    bootstrap-servers: ${KAFKA_BOOTSTRAP_SERVERS:localhost:29092}
+    producer:
+      key-serializer: org.apache.kafka.common.serialization.StringSerializer
+      value-serializer: org.apache.kafka.common.serialization.StringSerializer
+    consumer:
+      group-id: order-service
+      auto-offset-reset: earliest
+      key-deserializer: org.apache.kafka.common.serialization.StringDeserializer
+      value-deserializer: org.apache.kafka.common.serialization.StringDeserializer
+
+  cloud:
+    circuitbreaker:
+      resilience4j:
+        disable-time-limiter: true
+
 server:
   port: ${SERVER_PORT:8083}
+
+app:
+  kafka:
+    topics:
+      payment-events: ${PAYMENT_EVENTS_TOPIC:payment-events}
+  services:
+    user-url: ${USER_SERVICE_URL:http://localhost:8082}
+    connect-timeout: ${USER_SERVICE_CONNECT_TIMEOUT:2s}
+    read-timeout: ${USER_SERVICE_READ_TIMEOUT:5s}
+    circuit-breaker:
+      sliding-window-size: ${USER_SERVICE_CB_SLIDING_WINDOW_SIZE:10}
+      minimum-number-of-calls: ${USER_SERVICE_CB_MINIMUM_CALLS:5}
+      failure-rate-threshold: ${USER_SERVICE_CB_FAILURE_RATE_THRESHOLD:50}
+      wait-duration-in-open-state: ${USER_SERVICE_CB_WAIT_DURATION_IN_OPEN_STATE:10s}
+      permitted-number-of-calls-in-half-open-state: ${USER_SERVICE_CB_PERMITTED_HALF_OPEN_CALLS:3}
 
 management:
   endpoints:
@@ -33,3 +75,6 @@ management:
     health:
       probes:
         enabled: true
+  health:
+    circuitbreakers:
+      enabled: true

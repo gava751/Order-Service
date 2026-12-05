@@ -32,3 +32,5 @@ build/
 
 ### Mac ###
 .DS_Store
+/journal.txt
+/v3.log
