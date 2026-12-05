@@ -14,6 +14,7 @@ import java.math.BigDecimal;
 import java.util.Optional;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
@@ -43,9 +44,9 @@ class PaymentEventHandlerTest {
                 .build();
     }
 
-    private PaymentCompletedEvent event(String status) {
+    private PaymentCompletedEvent event(String orderId, String status) {
         return new PaymentCompletedEvent(PaymentCompletedEvent.PAYMENT_COMPLETED,
-                "payment-1", "7", 1L, status, null, new BigDecimal("100.00"));
+                "payment-1", orderId, 1L, status, null, new BigDecimal("100.00"));
     }
 
     @Test
@@ -54,39 +55,40 @@ class PaymentEventHandlerTest {
         OrderEntity order = order(OrderStatus.NEW);
         when(orderRepository.findById(7L)).thenReturn(Optional.of(order));
 
-        handler.handle(event("SUCCESS"));
+        handler.handle(event("7", "SUCCESS"));
 
         assertThat(order.getStatus()).isEqualTo(OrderStatus.PAID);
         verify(orderRepository).save(order);
     }
 
     @Test
-    @DisplayName("FAILED moves a NEW order to CANCELLED")
-    void failedMovesNewOrderToCancelled() {
+    @DisplayName("FAILED moves a NEW order to PAYMENT_FAILED")
+    void failedMovesNewOrderToPaymentFailed() {
         OrderEntity order = order(OrderStatus.NEW);
         when(orderRepository.findById(7L)).thenReturn(Optional.of(order));
 
-        handler.handle(event("FAILED"));
+        handler.handle(event("7", "FAILED"));
 
-        assertThat(order.getStatus()).isEqualTo(OrderStatus.CANCELLED);
+        assertThat(order.getStatus()).isEqualTo(OrderStatus.PAYMENT_FAILED);
         verify(orderRepository).save(order);
     }
 
     @Test
-    @DisplayName("non-numeric orderId is skipped")
-    void invalidOrderIdSkipped() {
-        handler.handle(new PaymentCompletedEvent(PaymentCompletedEvent.PAYMENT_COMPLETED,
-                "payment-1", "not-a-number", 1L, "SUCCESS", null, new BigDecimal("100.00")));
+    @DisplayName("non-numeric orderId is rejected without a repository call")
+    void invalidOrderIdRejected() {
+        assertThatThrownBy(() -> handler.handle(event("not-a-number", "SUCCESS")))
+                .isInstanceOf(PaymentEventRejectedException.class);
 
         verifyNoInteractions(orderRepository);
     }
 
     @Test
-    @DisplayName("event for a missing order is skipped")
-    void missingOrderSkipped() {
+    @DisplayName("event for a missing order is rejected")
+    void missingOrderRejected() {
         when(orderRepository.findById(7L)).thenReturn(Optional.empty());
 
-        handler.handle(event("SUCCESS"));
+        assertThatThrownBy(() -> handler.handle(event("7", "SUCCESS")))
+                .isInstanceOf(PaymentEventRejectedException.class);
 
         verify(orderRepository, never()).save(any(OrderEntity.class));
     }
@@ -97,19 +99,20 @@ class PaymentEventHandlerTest {
         OrderEntity order = order(OrderStatus.PAID);
         when(orderRepository.findById(7L)).thenReturn(Optional.of(order));
 
-        handler.handle(event("FAILED"));
+        handler.handle(event("7", "FAILED"));
 
         assertThat(order.getStatus()).isEqualTo(OrderStatus.PAID);
         verify(orderRepository, never()).save(any(OrderEntity.class));
     }
 
     @Test
-    @DisplayName("unknown payment status is skipped")
-    void unknownStatusSkipped() {
+    @DisplayName("unknown payment status is rejected and the order is left untouched")
+    void unknownStatusRejected() {
         OrderEntity order = order(OrderStatus.NEW);
         when(orderRepository.findById(7L)).thenReturn(Optional.of(order));
 
-        handler.handle(event("IN_PROGRESS"));
+        assertThatThrownBy(() -> handler.handle(event("7", "IN_PROGRESS")))
+                .isInstanceOf(PaymentEventRejectedException.class);
 
         assertThat(order.getStatus()).isEqualTo(OrderStatus.NEW);
         verify(orderRepository, never()).save(any(OrderEntity.class));

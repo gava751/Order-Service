@@ -1,7 +1,6 @@
 package com.innoboard.orderservice.service;
 
 import com.innoboard.orderservice.client.CachedUserClient;
-import com.innoboard.orderservice.client.UserClient;
 import com.innoboard.orderservice.domain.ItemEntity;
 import com.innoboard.orderservice.domain.OrderEntity;
 import com.innoboard.orderservice.domain.OrderItemEntity;
@@ -19,15 +18,22 @@ import com.innoboard.orderservice.exception.UserServiceUnavailableException;
 import com.innoboard.orderservice.mapper.OrderItemMapperImpl;
 import com.innoboard.orderservice.mapper.OrderMapperImpl;
 import com.innoboard.orderservice.repository.ItemRepository;
+import com.innoboard.orderservice.repository.OrderItemRepository;
 import com.innoboard.orderservice.repository.OrderRepository;
+import com.innoboard.orderservice.security.OrderAccessPolicy;
 import com.innoboard.orderservice.service.impl.OrderServiceImpl;
 import com.innoboard.orderservice.service.impl.OrderWriter;
+import jakarta.persistence.criteria.CriteriaBuilder;
+import jakarta.persistence.criteria.CriteriaQuery;
+import jakarta.persistence.criteria.Path;
+import jakarta.persistence.criteria.Root;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.ArgumentCaptor;
+import org.mockito.Captor;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.data.domain.PageImpl;
@@ -41,6 +47,7 @@ import java.math.BigDecimal;
 import java.time.LocalDate;
 import java.util.List;
 import java.util.Optional;
+import java.util.Set;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -48,6 +55,9 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyCollection;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anySet;
+import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockingDetails;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
@@ -58,6 +68,7 @@ import static org.mockito.Mockito.when;
 @DisplayName("OrderServiceImpl unit tests")
 class OrderServiceImplTest {
 
+    private static final long CALLER_ID = 5L;
     private static final Pageable PAGEABLE = PageRequest.of(0, 10);
 
     @Mock
@@ -65,9 +76,15 @@ class OrderServiceImplTest {
     @Mock
     private ItemRepository itemRepository;
     @Mock
+    private OrderItemRepository orderItemRepository;
+    @Mock
     private CachedUserClient cachedUserClient;
     @Mock
-    private UserClient userClient;
+    private OrderAccessPolicy orderAccess;
+    @Captor
+    private ArgumentCaptor<Specification<OrderEntity>> specificationCaptor;
+    @Captor
+    private ArgumentCaptor<OrderEntity> orderCaptor;
 
     private OrderServiceImpl orderService;
 
@@ -75,9 +92,10 @@ class OrderServiceImplTest {
     void setUp() {
         OrderMapperImpl orderMapper = new OrderMapperImpl();
         ReflectionTestUtils.setField(orderMapper, "orderItemMapper", new OrderItemMapperImpl());
-        OrderWriter orderWriter = new OrderWriter(orderRepository, itemRepository, new OrderItemMapperImpl());
-        orderService = new OrderServiceImpl(orderRepository, orderWriter, cachedUserClient,
-                userClient, orderMapper);
+        OrderWriter orderWriter = new OrderWriter(orderRepository, itemRepository, orderItemRepository,
+                new OrderItemMapperImpl(), orderAccess);
+        orderService = new OrderServiceImpl(orderRepository, orderWriter, cachedUserClient, orderMapper,
+                orderAccess);
     }
 
     private UserInfoResponse user(Long id) {
@@ -117,43 +135,86 @@ class OrderServiceImplTest {
         return order;
     }
 
+    private void assertFiltersByUserId(Specification<OrderEntity> specification, Long expectedUserId) {
+        @SuppressWarnings("unchecked")
+        Root<OrderEntity> root = mock(Root.class);
+        CriteriaBuilder criteriaBuilder = mock(CriteriaBuilder.class);
+        @SuppressWarnings("unchecked")
+        Path<Object> userIdPath = mock(Path.class);
+        when(root.get("userId")).thenReturn(userIdPath);
+
+        specification.toPredicate(root, mock(CriteriaQuery.class), criteriaBuilder);
+
+        verify(criteriaBuilder).equal(userIdPath, expectedUserId);
+    }
+
+    private void assertNotFilteredByUser(Specification<OrderEntity> specification) {
+        @SuppressWarnings("unchecked")
+        Root<OrderEntity> root = mock(Root.class);
+        CriteriaBuilder criteriaBuilder = mock(CriteriaBuilder.class);
+
+        specification.toPredicate(root, mock(CriteriaQuery.class), criteriaBuilder);
+
+        verify(criteriaBuilder, times(4)).conjunction();
+        assertThat(mockingDetails(criteriaBuilder).getInvocations())
+                .noneMatch(invocation -> invocation.getMethod().getName().equals("equal"));
+    }
+
     @Nested
     @DisplayName("create")
     class Create {
 
         @Test
-        @DisplayName("uses userId from JWT, links items, computes total, no user lookup")
-        void savesOrderWithJwtUserAndComputedTotal() {
-            when(itemRepository.findAllById(anySet())).thenReturn(List.of(
+        @DisplayName("uses userId of the caller, links items, computes total, no owner check")
+        void savesOrderWithCallerAndComputedTotal() {
+            when(orderAccess.userId()).thenReturn(CALLER_ID);
+            when(itemRepository.findAllById(Set.of(1L, 2L))).thenReturn(List.of(
                     item(1L, "Phone", "100.00"),
                     item(2L, "Laptop", "50.00")));
             when(orderRepository.save(any(OrderEntity.class))).thenAnswer(invocation -> invocation.getArgument(0));
-            when(cachedUserClient.getUser(5L)).thenReturn(user(5L));
+            when(cachedUserClient.getUser(CALLER_ID)).thenReturn(user(CALLER_ID));
 
-            OrderResponse response = orderService.create(5L, createRequest());
+            OrderResponse response = orderService.create(createRequest());
 
-            ArgumentCaptor<OrderEntity> captor = ArgumentCaptor.forClass(OrderEntity.class);
-            verify(orderRepository).save(captor.capture());
-            OrderEntity saved = captor.getValue();
-            assertThat(saved.getUserId()).isEqualTo(5L);
+            verify(orderRepository).save(orderCaptor.capture());
+            OrderEntity saved = orderCaptor.getValue();
+            assertThat(saved.getUserId()).isEqualTo(CALLER_ID);
             assertThat(saved.getStatus()).isEqualTo(OrderStatus.NEW);
             assertThat(saved.getTotalPrice()).isEqualByComparingTo("350.00");
             assertThat(saved.getOrderItems()).hasSize(2);
             assertThat(saved.getOrderItems().get(0).getOrder()).isSameAs(saved);
             assertThat(saved.getOrderItems().get(0).getItem().getId()).isEqualTo(1L);
             assertThat(saved.getOrderItems().get(0).getQuantity()).isEqualTo(2);
-            assertThat(response.user().id()).isEqualTo(5L);
+            assertThat(response.user().id()).isEqualTo(CALLER_ID);
             assertThat(response.items()).hasSize(2);
-            verifyNoInteractions(userClient);
+        }
+
+        @Test
+        @DisplayName("repeated item ids are merged into a single line")
+        void mergesRepeatedItemIds() {
+            when(orderAccess.userId()).thenReturn(CALLER_ID);
+            when(itemRepository.findAllById(Set.of(1L))).thenReturn(List.of(item(1L, "Phone", "100.00")));
+            when(orderRepository.save(any(OrderEntity.class))).thenAnswer(invocation -> invocation.getArgument(0));
+            when(cachedUserClient.getUser(CALLER_ID)).thenReturn(user(CALLER_ID));
+
+            orderService.create(new CreateOrderRequest(List.of(itemRequest(1L, 2), itemRequest(1L, 3))));
+
+            verify(orderRepository).save(orderCaptor.capture());
+            OrderEntity saved = orderCaptor.getValue();
+            assertThat(saved.getOrderItems()).hasSize(1);
+            assertThat(saved.getOrderItems().get(0).getQuantity()).isEqualTo(5);
+            assertThat(saved.getTotalPrice()).isEqualByComparingTo("500.00");
         }
 
         @Test
         @DisplayName("missing item ids throw ItemNotFoundException and nothing is saved")
         void missingItemsThrowAndNothingIsSaved() {
+            when(orderAccess.userId()).thenReturn(CALLER_ID);
             when(itemRepository.findAllById(anySet())).thenReturn(List.of(item(1L, "Phone", "100.00")));
 
-            assertThatThrownBy(() -> orderService.create(5L, createRequest()))
-                    .isInstanceOf(ItemNotFoundException.class);
+            assertThatThrownBy(() -> orderService.create(createRequest()))
+                    .isInstanceOf(ItemNotFoundException.class)
+                    .hasMessageContaining("[2]");
 
             verify(orderRepository, never()).save(any(OrderEntity.class));
         }
@@ -161,15 +222,16 @@ class OrderServiceImplTest {
         @Test
         @DisplayName("user service failure degrades gracefully with userInfoAvailable=false")
         void userFailureDegradesGracefully() {
+            when(orderAccess.userId()).thenReturn(CALLER_ID);
             when(itemRepository.findAllById(anySet())).thenReturn(List.of(
                     item(1L, "Phone", "100.00"), item(2L, "Laptop", "50.00")));
             when(orderRepository.save(any(OrderEntity.class))).thenAnswer(invocation -> invocation.getArgument(0));
-            when(cachedUserClient.getUser(5L)).thenThrow(new UserServiceUnavailableException());
+            when(cachedUserClient.getUser(CALLER_ID)).thenThrow(new UserServiceUnavailableException());
 
-            OrderResponse response = orderService.create(5L, createRequest());
+            OrderResponse response = orderService.create(createRequest());
 
             assertThat(response.user().userInfoAvailable()).isFalse();
-            assertThat(response.user().id()).isEqualTo(5L);
+            assertThat(response.user().id()).isEqualTo(CALLER_ID);
             assertThat(response.items()).hasSize(2);
         }
     }
@@ -179,44 +241,41 @@ class OrderServiceImplTest {
     class GetOrder {
 
         @Test
-        @DisplayName("returns order enriched with user info for owner")
+        @DisplayName("returns order enriched with user info after the access check")
         void returnsEnrichedOrderForOwner() {
-            when(orderRepository.findWithItemsById(10L)).thenReturn(Optional.of(order(10L, 5L, OrderStatus.NEW)));
-            when(cachedUserClient.getUser(5L)).thenReturn(user(5L));
+            OrderEntity order = order(10L, CALLER_ID, OrderStatus.NEW);
+            when(orderRepository.findWithItemsById(10L)).thenReturn(Optional.of(order));
+            when(cachedUserClient.getUser(CALLER_ID)).thenReturn(user(CALLER_ID));
 
-            OrderResponse response = orderService.getOrder(5L, false, 10L);
+            OrderResponse response = orderService.getOrder(10L);
 
             assertThat(response.id()).isEqualTo(10L);
-            assertThat(response.user().id()).isEqualTo(5L);
             assertThat(response.user().userInfoAvailable()).isTrue();
-            verifyNoInteractions(userClient);
+            verify(orderAccess).requireOwnerOrAdmin(order);
         }
 
         @Test
-        @DisplayName("unknown order throws OrderNotFoundException without user lookup")
-        void unknownOrderThrowsWithoutUserLookup() {
-            when(orderRepository.findWithItemsById(99L)).thenReturn(Optional.empty());
+        @DisplayName("another user's order is denied by the access policy before user lookup")
+        void foreignOrderIsDenied() {
+            OrderEntity order = order(10L, 7L, OrderStatus.NEW);
+            when(orderRepository.findWithItemsById(10L)).thenReturn(Optional.of(order));
+            doThrow(new AccessDeniedException("denied")).when(orderAccess).requireOwnerOrAdmin(order);
 
-            assertThatThrownBy(() -> orderService.getOrder(5L, false, 99L))
-                    .isInstanceOf(OrderNotFoundException.class);
-
-            verifyNoInteractions(cachedUserClient, userClient);
-        }
-
-        @Test
-        @DisplayName("another user's order is denied for USER and allowed for ADMIN")
-        void foreignOrderAccessControlled() {
-            when(orderRepository.findWithItemsById(10L)).thenReturn(Optional.of(order(10L, 7L, OrderStatus.NEW)));
-
-            assertThatThrownBy(() -> orderService.getOrder(5L, false, 10L))
+            assertThatThrownBy(() -> orderService.getOrder(10L))
                     .isInstanceOf(AccessDeniedException.class);
 
-            when(orderRepository.findWithItemsById(10L)).thenReturn(Optional.of(order(10L, 7L, OrderStatus.NEW)));
-            when(cachedUserClient.getUser(7L)).thenReturn(user(7L));
+            verifyNoInteractions(cachedUserClient);
+        }
 
-            OrderResponse response = orderService.getOrder(5L, true, 10L);
+        @Test
+        @DisplayName("unknown order throws OrderNotFoundException without access check or user lookup")
+        void unknownOrderThrows() {
+            when(orderRepository.findWithItemsById(99L)).thenReturn(Optional.empty());
 
-            assertThat(response.user().id()).isEqualTo(7L);
+            assertThatThrownBy(() -> orderService.getOrder(99L))
+                    .isInstanceOf(OrderNotFoundException.class);
+
+            verifyNoInteractions(cachedUserClient, orderAccess);
         }
     }
 
@@ -225,22 +284,55 @@ class OrderServiceImplTest {
     class GetAll {
 
         @Test
-        @DisplayName("loads user info once per unique user id")
-        void loadsUserInfoOncePerUniqueUser() {
+        @DisplayName("USER sees only own orders, user info is loaded once per unique user")
+        void restrictsToOwnerFilterAndLoadsUserInfoOncePerUser() {
             OrderEntity first = order(1L, 5L, OrderStatus.NEW);
             OrderEntity second = order(2L, 5L, OrderStatus.NEW);
-            OrderEntity third = order(3L, 7L, OrderStatus.NEW);
+            when(orderAccess.ownerFilter()).thenReturn(5L);
             when(orderRepository.findAll(any(Specification.class), any(Pageable.class)))
-                    .thenReturn(new PageImpl<>(List.of(first, second, third), PAGEABLE, 3));
-            when(orderRepository.findAllWithItemsByIdIn(anyCollection())).thenReturn(List.of(first, second, third));
+                    .thenReturn(new PageImpl<>(List.of(first, second), PAGEABLE, 2));
+            when(orderRepository.findAllWithItemsByIdIn(anyCollection())).thenReturn(List.of(first, second));
             when(cachedUserClient.getUser(5L)).thenReturn(user(5L));
+
+            var page = orderService.getAll(null, null, null, PAGEABLE);
+
+            assertThat(page.getContent()).hasSize(2);
+            assertThat(page.getContent().get(1).user().id()).isEqualTo(5L);
+            verify(orderRepository).findAll(specificationCaptor.capture(), any(Pageable.class));
+            assertFiltersByUserId(specificationCaptor.getValue(), 5L);
+            verify(cachedUserClient, times(1)).getUser(anyLong());
+        }
+
+        @Test
+        @DisplayName("ADMIN sees all orders")
+        void adminFilterIsNotApplied() {
+            OrderEntity foreign = order(1L, 7L, OrderStatus.NEW);
+            when(orderAccess.ownerFilter()).thenReturn(null);
+            when(orderRepository.findAll(any(Specification.class), any(Pageable.class)))
+                    .thenReturn(new PageImpl<>(List.of(foreign), PAGEABLE, 1));
+            when(orderRepository.findAllWithItemsByIdIn(anyCollection())).thenReturn(List.of(foreign));
             when(cachedUserClient.getUser(7L)).thenReturn(user(7L));
 
-            var page = orderService.getAll(null, null, null, PAGEABLE, 1L, true);
+            var page = orderService.getAll(null, null, null, PAGEABLE);
 
-            assertThat(page.getContent()).hasSize(3);
-            assertThat(page.getContent().get(2).user().id()).isEqualTo(7L);
-            verify(cachedUserClient, times(2)).getUser(anyLong());
+            assertThat(page.getContent().get(0).user().id()).isEqualTo(7L);
+            verify(orderRepository).findAll(specificationCaptor.capture(), any(Pageable.class));
+            assertNotFilteredByUser(specificationCaptor.getValue());
+        }
+
+        @Test
+        @DisplayName("user service failure degrades gracefully")
+        void userFailureDegradesGracefully() {
+            OrderEntity first = order(1L, 5L, OrderStatus.NEW);
+            when(orderAccess.ownerFilter()).thenReturn(5L);
+            when(orderRepository.findAll(any(Specification.class), any(Pageable.class)))
+                    .thenReturn(new PageImpl<>(List.of(first), PAGEABLE, 1));
+            when(orderRepository.findAllWithItemsByIdIn(anyCollection())).thenReturn(List.of(first));
+            when(cachedUserClient.getUser(5L)).thenThrow(new UserServiceUnavailableException());
+
+            var page = orderService.getAll(null, null, null, PAGEABLE);
+
+            assertThat(page.getContent().get(0).user().userInfoAvailable()).isFalse();
         }
     }
 
@@ -249,32 +341,37 @@ class OrderServiceImplTest {
     class GetAllByUserId {
 
         @Test
-        @DisplayName("validates user first and returns paginated orders with the same user info")
-        void validatesUserAndReturnsPage() {
-            when(userClient.getUserById(5L)).thenReturn(user(5L));
+        @DisplayName("returns paginated orders of the user with cached user info")
+        void returnsPageWithUserInfo() {
             OrderEntity first = order(1L, 5L, OrderStatus.NEW);
-            OrderEntity second = order(2L, 5L, OrderStatus.NEW);
             when(orderRepository.findAll(any(Specification.class), any(Pageable.class)))
-                    .thenReturn(new PageImpl<>(List.of(first, second), PAGEABLE, 2));
-            when(orderRepository.findAllWithItemsByIdIn(anyCollection())).thenReturn(List.of(first, second));
+                    .thenReturn(new PageImpl<>(List.of(first), PAGEABLE, 1));
+            when(orderRepository.findAllWithItemsByIdIn(anyCollection())).thenReturn(List.of(first));
+            when(cachedUserClient.getUser(5L)).thenReturn(user(5L));
 
             var page = orderService.getAllByUserId(5L, PAGEABLE);
 
-            assertThat(page.getContent()).hasSize(2);
-            assertThat(page.getTotalElements()).isEqualTo(2);
-            assertThat(page.getContent().get(0).user().id()).isEqualTo(5L);
-            verify(cachedUserClient, never()).getUser(anyLong());
+            assertThat(page.getTotalElements()).isEqualTo(1);
+            assertThat(page.getContent().get(0).user().userInfoAvailable()).isTrue();
+            verify(orderRepository).findAll(specificationCaptor.capture(), any(Pageable.class));
+            assertFiltersByUserId(specificationCaptor.getValue(), 5L);
+            verify(orderAccess, never()).ownerFilter();
         }
 
         @Test
-        @DisplayName("nonexistent user propagates 404 without repository query")
-        void nonexistentUserPropagatesWithoutRepositoryQuery() {
-            when(userClient.getUserById(5L)).thenThrow(new UserNotFoundException("User not found"));
+        @DisplayName("user unknown to the User Service degrades to userInfoAvailable=false instead of 404")
+        void unknownUserDegradesGracefully() {
+            OrderEntity orphaned = order(1L, 5L, OrderStatus.NEW);
+            when(orderRepository.findAll(any(Specification.class), any(Pageable.class)))
+                    .thenReturn(new PageImpl<>(List.of(orphaned), PAGEABLE, 1));
+            when(orderRepository.findAllWithItemsByIdIn(anyCollection())).thenReturn(List.of(orphaned));
+            when(cachedUserClient.getUser(5L)).thenThrow(new UserNotFoundException("User not found"));
 
-            assertThatThrownBy(() -> orderService.getAllByUserId(5L, PAGEABLE))
-                    .isInstanceOf(UserNotFoundException.class);
+            var page = orderService.getAllByUserId(5L, PAGEABLE);
 
-            verify(orderRepository, never()).findAll(any(Specification.class), any(Pageable.class));
+            assertThat(page.getTotalElements()).isEqualTo(1);
+            assertThat(page.getContent().get(0).user().userInfoAvailable()).isFalse();
+            assertThat(page.getContent().get(0).user().id()).isEqualTo(5L);
         }
     }
 
@@ -285,32 +382,28 @@ class OrderServiceImplTest {
         @Test
         @DisplayName("replaces items, recalculates total and returns enriched response")
         void replacesItemsAndRecalculatesTotal() {
-            when(orderRepository.findWithItemsById(10L))
-                    .thenReturn(Optional.of(order(10L, 5L, OrderStatus.NEW)));
+            OrderEntity existing = order(10L, CALLER_ID, OrderStatus.NEW);
+            when(orderRepository.findById(10L)).thenReturn(Optional.of(existing));
             when(itemRepository.findAllById(anySet())).thenReturn(List.of(item(2L, "Laptop", "50.00")));
             when(orderRepository.save(any(OrderEntity.class))).thenAnswer(invocation -> invocation.getArgument(0));
-            when(cachedUserClient.getUser(5L)).thenReturn(user(5L));
+            when(cachedUserClient.getUser(CALLER_ID)).thenReturn(user(CALLER_ID));
 
-            OrderResponse response = orderService.update(5L, false, 10L,
-                    new UpdateOrderRequest(List.of(itemRequest(2L, 3))));
+            OrderResponse response = orderService.update(10L, new UpdateOrderRequest(List.of(itemRequest(2L, 3))));
 
-            ArgumentCaptor<OrderEntity> captor = ArgumentCaptor.forClass(OrderEntity.class);
-            verify(orderRepository).save(captor.capture());
-            OrderEntity saved = captor.getValue();
-            assertThat(saved.getOrderItems()).hasSize(1);
-            assertThat(saved.getOrderItems().get(0).getItem().getId()).isEqualTo(2L);
-            assertThat(saved.getTotalPrice()).isEqualByComparingTo("150.00");
-            assertThat(response.user().id()).isEqualTo(5L);
+            verify(orderAccess).requireOwnerOrAdmin(existing);
+            assertThat(existing.getOrderItems()).hasSize(1);
+            assertThat(existing.getOrderItems().get(0).getItem().getId()).isEqualTo(2L);
+            assertThat(existing.getTotalPrice()).isEqualByComparingTo("150.00");
+            assertThat(response.user().id()).isEqualTo(CALLER_ID);
         }
 
         @Test
         @DisplayName("USER cannot modify a PAID order")
         void userCannotModifyPaidOrder() {
-            when(orderRepository.findWithItemsById(10L))
-                    .thenReturn(Optional.of(order(10L, 5L, OrderStatus.PAID)));
+            when(orderRepository.findById(10L))
+                    .thenReturn(Optional.of(order(10L, CALLER_ID, OrderStatus.PAID)));
 
-            assertThatThrownBy(() -> orderService.update(5L, false, 10L,
-                    new UpdateOrderRequest(List.of(itemRequest(1L, 1)))))
+            assertThatThrownBy(() -> orderService.update(10L, new UpdateOrderRequest(List.of(itemRequest(1L, 1)))))
                     .isInstanceOf(OrderNotModifiableException.class);
 
             verify(orderRepository, never()).save(any(OrderEntity.class));
@@ -319,27 +412,41 @@ class OrderServiceImplTest {
         @Test
         @DisplayName("ADMIN can modify a PAID order")
         void adminCanModifyPaidOrder() {
-            when(orderRepository.findWithItemsById(10L))
-                    .thenReturn(Optional.of(order(10L, 5L, OrderStatus.PAID)));
+            when(orderRepository.findById(10L))
+                    .thenReturn(Optional.of(order(10L, CALLER_ID, OrderStatus.PAID)));
+            when(orderAccess.isAdmin()).thenReturn(true);
             when(itemRepository.findAllById(anySet())).thenReturn(List.of(item(2L, "Laptop", "50.00")));
             when(orderRepository.save(any(OrderEntity.class))).thenAnswer(invocation -> invocation.getArgument(0));
-            when(cachedUserClient.getUser(5L)).thenReturn(user(5L));
+            when(cachedUserClient.getUser(CALLER_ID)).thenReturn(user(CALLER_ID));
 
-            OrderResponse response = orderService.update(5L, true, 10L,
-                    new UpdateOrderRequest(List.of(itemRequest(2L, 3))));
+            OrderResponse response = orderService.update(10L, new UpdateOrderRequest(List.of(itemRequest(2L, 3))));
 
             assertThat(response.status()).isEqualTo(OrderStatus.PAID);
         }
 
         @Test
+        @DisplayName("another user's order is denied before any modification")
+        void foreignOrderIsDenied() {
+            OrderEntity existing = order(10L, 7L, OrderStatus.NEW);
+            when(orderRepository.findById(10L)).thenReturn(Optional.of(existing));
+            doThrow(new AccessDeniedException("denied")).when(orderAccess).requireOwnerOrAdmin(existing);
+
+            assertThatThrownBy(() -> orderService.update(10L, new UpdateOrderRequest(List.of(itemRequest(1L, 1)))))
+                    .isInstanceOf(AccessDeniedException.class);
+
+            verify(orderRepository, never()).save(any(OrderEntity.class));
+            verifyNoInteractions(itemRepository, cachedUserClient);
+            assertThat(existing.getOrderItems()).hasSize(1);
+        }
+
+        @Test
         @DisplayName("missing item throws ItemNotFoundException before any order modification")
         void missingItemThrowsBeforeOrderModification() {
-            OrderEntity existing = order(10L, 5L, OrderStatus.NEW);
-            when(orderRepository.findWithItemsById(10L)).thenReturn(Optional.of(existing));
+            OrderEntity existing = order(10L, CALLER_ID, OrderStatus.NEW);
+            when(orderRepository.findById(10L)).thenReturn(Optional.of(existing));
             when(itemRepository.findAllById(anySet())).thenReturn(List.of(item(1L, "Phone", "100.00")));
 
-            assertThatThrownBy(() -> orderService.update(5L, false, 10L,
-                    new UpdateOrderRequest(List.of(itemRequest(2L, 1)))))
+            assertThatThrownBy(() -> orderService.update(10L, new UpdateOrderRequest(List.of(itemRequest(2L, 1)))))
                     .isInstanceOf(ItemNotFoundException.class);
 
             verify(orderRepository, never()).save(any(OrderEntity.class));
@@ -348,11 +455,10 @@ class OrderServiceImplTest {
 
         @Test
         @DisplayName("unknown order throws OrderNotFoundException without saving")
-        void unknownOrderThrowsWithoutSaving() {
-            when(orderRepository.findWithItemsById(99L)).thenReturn(Optional.empty());
+        void unknownOrderThrows() {
+            when(orderRepository.findById(99L)).thenReturn(Optional.empty());
 
-            assertThatThrownBy(() -> orderService.update(5L, false, 99L,
-                    new UpdateOrderRequest(List.of(itemRequest(1L, 1)))))
+            assertThatThrownBy(() -> orderService.update(99L, new UpdateOrderRequest(List.of(itemRequest(1L, 1)))))
                     .isInstanceOf(OrderNotFoundException.class);
 
             verify(orderRepository, never()).save(any(OrderEntity.class));
@@ -366,39 +472,54 @@ class OrderServiceImplTest {
         @Test
         @DisplayName("NEW order is deleted for USER")
         void deletesNewOrderForUser() {
-            OrderEntity existing = order(10L, 5L, OrderStatus.NEW);
-            when(orderRepository.findWithItemsById(10L)).thenReturn(Optional.of(existing));
+            OrderEntity existing = order(10L, CALLER_ID, OrderStatus.NEW);
+            when(orderRepository.findById(10L)).thenReturn(Optional.of(existing));
 
-            orderService.delete(5L, false, 10L);
+            orderService.delete(10L);
 
+            verify(orderAccess).requireOwnerOrAdmin(existing);
             verify(orderRepository).delete(existing);
         }
 
         @Test
         @DisplayName("PAID order deletion is denied for USER and allowed for ADMIN")
         void paidOrderDeletionControlled() {
-            when(orderRepository.findWithItemsById(10L))
-                    .thenReturn(Optional.of(order(10L, 5L, OrderStatus.PAID)));
+            when(orderRepository.findById(10L))
+                    .thenReturn(Optional.of(order(10L, CALLER_ID, OrderStatus.PAID)));
 
-            assertThatThrownBy(() -> orderService.delete(5L, false, 10L))
+            assertThatThrownBy(() -> orderService.delete(10L))
                     .isInstanceOf(OrderNotModifiableException.class);
 
             verify(orderRepository, never()).delete(any(OrderEntity.class));
 
-            when(orderRepository.findWithItemsById(10L))
-                    .thenReturn(Optional.of(order(10L, 5L, OrderStatus.PAID)));
+            when(orderAccess.isAdmin()).thenReturn(true);
+            when(orderRepository.findById(10L))
+                    .thenReturn(Optional.of(order(10L, CALLER_ID, OrderStatus.PAID)));
 
-            orderService.delete(5L, true, 10L);
+            orderService.delete(10L);
 
             verify(orderRepository).delete(any(OrderEntity.class));
         }
 
         @Test
+        @DisplayName("another user's order cannot be deleted")
+        void foreignOrderIsDenied() {
+            OrderEntity existing = order(10L, 7L, OrderStatus.NEW);
+            when(orderRepository.findById(10L)).thenReturn(Optional.of(existing));
+            doThrow(new AccessDeniedException("denied")).when(orderAccess).requireOwnerOrAdmin(existing);
+
+            assertThatThrownBy(() -> orderService.delete(10L))
+                    .isInstanceOf(AccessDeniedException.class);
+
+            verify(orderRepository, never()).delete(any(OrderEntity.class));
+        }
+
+        @Test
         @DisplayName("unknown order throws OrderNotFoundException")
         void unknownOrderThrows() {
-            when(orderRepository.findWithItemsById(99L)).thenReturn(Optional.empty());
+            when(orderRepository.findById(99L)).thenReturn(Optional.empty());
 
-            assertThatThrownBy(() -> orderService.delete(5L, false, 99L))
+            assertThatThrownBy(() -> orderService.delete(99L))
                     .isInstanceOf(OrderNotFoundException.class);
 
             verify(orderRepository, never()).delete(any(OrderEntity.class));

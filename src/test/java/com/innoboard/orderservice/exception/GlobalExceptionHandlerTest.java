@@ -9,6 +9,7 @@ import org.springframework.http.HttpMethod;
 import org.springframework.http.ResponseEntity;
 import org.springframework.mock.web.MockHttpServletRequest;
 import org.springframework.security.access.AccessDeniedException;
+import org.springframework.security.oauth2.server.resource.InvalidBearerTokenException;
 import org.springframework.web.HttpMediaTypeNotSupportedException;
 import org.springframework.web.HttpRequestMethodNotSupportedException;
 import org.springframework.web.method.annotation.MethodArgumentTypeMismatchException;
@@ -28,6 +29,28 @@ class GlobalExceptionHandlerTest {
         MockHttpServletRequest request = new MockHttpServletRequest();
         request.setRequestURI(uri);
         return request;
+    }
+
+    @Test
+    @DisplayName("item in use maps to 409 with the item id")
+    void itemInUseMapsToConflict() {
+        ResponseEntity<ErrorResponse> response = handler.handleItemInUse(new ItemInUseException(3L),
+                request("/api/items/3"));
+
+        assertThat(response.getStatusCode().value()).isEqualTo(409);
+        assertThat(response.getBody().message())
+                .isEqualTo("Item with id=3 is used in orders and cannot be deleted");
+        assertThat(response.getBody().path()).isEqualTo("/api/items/3");
+    }
+
+    @Test
+    @DisplayName("invalid bearer token maps to 401 with a neutral message")
+    void invalidBearerTokenMapsTo401() {
+        ResponseEntity<ErrorResponse> response = handler.handleInvalidBearerToken(
+                new InvalidBearerTokenException("Missing user_id claim"), request("/api/orders"));
+
+        assertThat(response.getStatusCode().value()).isEqualTo(401);
+        assertThat(response.getBody().message()).isEqualTo("Invalid or missing token");
     }
 
     @Test
@@ -128,6 +151,12 @@ class GlobalExceptionHandlerTest {
                 .getStatusCode().value()).isEqualTo(404);
         assertThat(handler.handleItemNotFound(new ItemNotFoundException("x"), request("/r"))
                 .getStatusCode().value()).isEqualTo(404);
+        assertThat(handler.handleItemNotFound(new ItemNotFoundException(1L), request("/r")).getBody().message())
+                .isEqualTo("Item with id=1 not found");
+        assertThat(handler.handleItemInUse(new ItemInUseException(1L), request("/r"))
+                .getStatusCode().value()).isEqualTo(409);
+        assertThat(handler.handleInvalidBearerToken(new InvalidBearerTokenException("x"), request("/r"))
+                .getStatusCode().value()).isEqualTo(401);
         assertThat(handler.handleOrderNotModifiable(new OrderNotModifiableException(1L, "PAID"), request("/r"))
                 .getStatusCode().value()).isEqualTo(409);
         assertThat(handler.handleAccessDenied(new AccessDeniedException("x"), request("/r"))

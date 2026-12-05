@@ -20,15 +20,19 @@ public class PaymentEventConsumer {
 
     @KafkaListener(topics = "${app.kafka.topics.payment-events}")
     public void onMessage(String payload) {
+        PaymentCompletedEvent event = parse(payload);
+        if (!PaymentCompletedEvent.PAYMENT_COMPLETED.equals(event.type())) {
+            throw new PaymentEventRejectedException(
+                    "Unsupported payment event type '" + event.type() + "' for payment " + event.paymentId());
+        }
+        paymentEventHandler.handle(event);
+    }
+
+    private PaymentCompletedEvent parse(String payload) {
         try {
-            PaymentCompletedEvent event = objectMapper.readValue(payload, PaymentCompletedEvent.class);
-            if (!PaymentCompletedEvent.PAYMENT_COMPLETED.equals(event.type())) {
-                log.warn("Payment event of unknown type '{}' skipped: {}", event.type(), event.paymentId());
-                return;
-            }
-            paymentEventHandler.handle(event);
+            return objectMapper.readValue(payload, PaymentCompletedEvent.class);
         } catch (JacksonException e) {
-            log.error("Invalid PaymentCompletedEvent payload skipped: {}", e.getMessage());
+            throw new PaymentEventRejectedException("Unparseable payment event payload", e);
         }
     }
 }

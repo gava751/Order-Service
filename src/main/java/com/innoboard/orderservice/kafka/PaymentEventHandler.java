@@ -19,29 +19,33 @@ public class PaymentEventHandler {
 
     @Transactional
     public void handle(PaymentCompletedEvent event) {
-        Long orderId = parseOrderId(event.orderId());
-        if (orderId == null) {
-            log.warn("PaymentCompletedEvent skipped: invalid orderId '{}'", event.orderId());
-            return;
-        }
-        OrderEntity order = orderRepository.findById(orderId).orElse(null);
-        if (order == null) {
-            log.warn("PaymentCompletedEvent skipped: order {} not found", event.orderId());
-            return;
-        }
+        OrderEntity order = findOrder(event);
         if (!OrderStatus.NEW.equals(order.getStatus())) {
-            log.info("PaymentCompletedEvent skipped: order {} is already {}", orderId, order.getStatus());
+            log.info("PaymentCompletedEvent skipped: order {} is already {}", order.getId(), order.getStatus());
             return;
         }
         OrderStatus target = resolveTarget(event.status());
         if (target == null) {
-            log.warn("PaymentCompletedEvent skipped: unknown payment status '{}' for order {}",
-                    event.status(), orderId);
-            return;
+            throw new PaymentEventRejectedException(
+                    "Unknown payment status '" + event.status() + "' for order " + order.getId());
         }
         order.setStatus(target);
         orderRepository.save(order);
-        log.info("Order {} marked {} by payment {}", orderId, target, event.paymentId());
+        log.info("Order {} marked {} by payment {}", order.getId(), target, event.paymentId());
+    }
+
+    private OrderEntity findOrder(PaymentCompletedEvent event) {
+        Long orderId = parseOrderId(event.orderId());
+        if (orderId == null) {
+            throw new PaymentEventRejectedException(
+                    "Invalid orderId '" + event.orderId() + "' in payment event " + event.paymentId());
+        }
+        OrderEntity order = orderRepository.findById(orderId).orElse(null);
+        if (order == null) {
+            throw new PaymentEventRejectedException(
+                    "Order " + orderId + " not found for payment event " + event.paymentId());
+        }
+        return order;
     }
 
     private Long parseOrderId(String orderId) {
@@ -57,7 +61,7 @@ public class PaymentEventHandler {
             return OrderStatus.PAID;
         }
         if ("FAILED".equalsIgnoreCase(paymentStatus)) {
-            return OrderStatus.CANCELLED;
+            return OrderStatus.PAYMENT_FAILED;
         }
         return null;
     }

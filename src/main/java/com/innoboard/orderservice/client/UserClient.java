@@ -14,6 +14,16 @@ import org.springframework.web.client.RestClientResponseException;
 
 import java.util.concurrent.ExecutionException;
 
+/**
+ * HTTP client for the User Service public API. Every call forwards the
+ * caller's JWT and runs through the {@code userService} circuit breaker. The
+ * breaker call happens on its own thread, so the token is captured from the
+ * security context beforehand: a missing security context fails fast without a
+ * network attempt. Response mapping: 404 becomes
+ * {@link com.innoboard.orderservice.exception.UserNotFoundException}, any
+ * other failure becomes
+ * {@link com.innoboard.orderservice.exception.UserServiceUnavailableException}.
+ */
 @Component
 public class UserClient {
 
@@ -25,6 +35,11 @@ public class UserClient {
         this.circuitBreakerFactory = circuitBreakerFactory;
     }
 
+    /**
+     * Looks up a user through the circuit breaker and maps the response to
+     * {@link UserInfoResponse}; on failure the breaker fallback applies the
+     * exception mapping described in the class documentation.
+     */
     public UserInfoResponse getUserById(Long id) {
         String bearerToken = currentBearerToken();
         if (bearerToken == null) {
@@ -43,16 +58,17 @@ public class UserClient {
     }
 
     private UserResponse fetch(Long id, String bearerToken) {
+        System.out.println("### FETCH id=" + id + " thread=" + Thread.currentThread().getName());
         try {
-            UserResponse response = userRestClient.get()
+            UserWithCardsResponse response = userRestClient.get()
                     .uri("/api/users/{id}", id)
                     .header(HttpHeaders.AUTHORIZATION, bearerToken)
                     .retrieve()
-                    .body(UserResponse.class);
-            if (response == null) {
+                    .body(UserWithCardsResponse.class);
+            if (response == null || response.user() == null) {
                 throw new UserServiceUnavailableException();
             }
-            return response;
+            return response.user();
         } catch (RestClientResponseException e) {
             if (e.getStatusCode() == HttpStatus.NOT_FOUND) {
                 throw new UserNotFoundException("User not found in User Service");

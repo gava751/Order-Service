@@ -9,9 +9,7 @@ import com.innoboard.orderservice.dto.UpdateOrderRequest;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
-import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.MediaType;
-import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.web.servlet.MvcResult;
 import org.springframework.test.web.servlet.request.RequestPostProcessor;
 
@@ -19,6 +17,8 @@ import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
 
+import static com.github.tomakehurst.wiremock.client.WireMock.getRequestedFor;
+import static com.github.tomakehurst.wiremock.client.WireMock.urlEqualTo;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.hamcrest.Matchers.hasKey;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.delete;
@@ -32,9 +32,6 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 class OrderFlowIntegrationTest extends IntegrationTestBase {
 
     private List<ItemEntity> seededItems;
-
-    @Autowired
-    private JdbcTemplate jdbcTemplate;
 
     @BeforeEach
     void seedItems() {
@@ -174,6 +171,49 @@ class OrderFlowIntegrationTest extends IntegrationTestBase {
     }
 
     @Test
+    @DisplayName("another user cannot update or delete a foreign order")
+    void foreignOrderCannotBeUpdatedOrDeletedByUser() throws Exception {
+        OrderResponse created = createOrderAs(userToken(2L), 2L);
+        String replacement = objectMapper.writeValueAsString(new UpdateOrderRequest(
+                List.of(new OrderItemRequest(seededItems.get(1).getId(), 3))));
+
+        mockMvc.perform(put("/api/orders/" + created.id())
+                        .with(userToken(1L))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(replacement))
+                .andExpect(status().isForbidden())
+                .andExpect(jsonPath("$.status").value(403));
+
+        mockMvc.perform(delete("/api/orders/" + created.id()).with(userToken(1L)))
+                .andExpect(status().isForbidden());
+
+        assertThat(getOrder(created.id(), userToken(2L)).items()).hasSize(2);
+        assertThat(jdbcTemplate.queryForObject(
+                "select count(*) from orders where id = ? and deleted = false", Integer.class, created.id()))
+                .isEqualTo(1);
+    }
+
+    @Test
+    @DisplayName("ADMIN updates and deletes a foreign order")
+    void adminUpdatesAndDeletesForeignOrder() throws Exception {
+        OrderResponse created = createOrderAs(userToken(2L), 2L);
+
+        mockMvc.perform(put("/api/orders/" + created.id())
+                        .with(adminToken(9L))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(new UpdateOrderRequest(
+                                List.of(new OrderItemRequest(seededItems.get(1).getId(), 3))))))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.user.id").value(2));
+
+        mockMvc.perform(delete("/api/orders/" + created.id()).with(adminToken(9L)))
+                .andExpect(status().isNoContent());
+
+        mockMvc.perform(get("/api/orders/" + created.id()).with(userToken(2L)))
+                .andExpect(status().isNotFound());
+    }
+
+    @Test
     @DisplayName("get unknown order returns 404")
     void getUnknownOrderReturnsNotFound() throws Exception {
         mockMvc.perform(get("/api/orders/999999").with(userToken(1L)))
@@ -227,7 +267,7 @@ class OrderFlowIntegrationTest extends IntegrationTestBase {
     }
 
     @Test
-    @DisplayName("delete hides order from reads but keeps soft-deleted row")
+    @DisplayName("delete hides order from reads, keeps its row and its line items")
     void deleteOrderSoftDeletes() throws Exception {
         OrderResponse created = createDefaultOrder();
 
@@ -239,7 +279,30 @@ class OrderFlowIntegrationTest extends IntegrationTestBase {
 
         Boolean deleted = jdbcTemplate.queryForObject(
                 "select deleted from orders where id = ?", Boolean.class, created.id());
+        Integer lineItems = jdbcTemplate.queryForObject(
+                "select count(*) from order_items where order_id = ?", Integer.class, created.id());
         assertThat(deleted).isTrue();
+        assertThat(lineItems).isEqualTo(2);
+    }
+
+    @Test
+    @DisplayName("create merges repeated item ids into a single line")
+    void createMergesRepeatedItemLines() throws Exception {
+        MvcResult result = mockMvc.perform(post("/api/orders")
+                        .with(userToken(1L))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"items\":[{\"itemId\":%d,\"quantity\":2},{\"itemId\":%d,\"quantity\":3},{\"itemId\":%d,\"quantity\":1}]}"
+                                .formatted(seededItems.get(0).getId(), seededItems.get(0).getId(),
+                                        seededItems.get(1).getId())))
+                .andExpect(status().isCreated())
+                .andReturn();
+
+        OrderResponse response = objectMapper.readValue(
+                result.getResponse().getContentAsString(StandardCharsets.UTF_8), OrderResponse.class);
+        assertThat(response.items()).hasSize(2);
+        assertThat(response.items().get(0).itemId()).isEqualTo(seededItems.get(0).getId());
+        assertThat(response.items().get(0).quantity()).isEqualTo(5);
+        assertThat(response.totalPrice()).isEqualByComparingTo("650.00");
     }
 
     @Test
@@ -331,13 +394,6 @@ class OrderFlowIntegrationTest extends IntegrationTestBase {
     }
 
     @Test
-    @DisplayName("get orders by nonexistent user returns 404")
-    void getOrdersByNonexistentUserReturnsNotFound() throws Exception {
-        mockMvc.perform(get("/api/orders/user/999").with(adminToken(9L)))
-                .andExpect(status().isNotFound());
-    }
-
-    @Test
     @DisplayName("order reads degrade gracefully when user service is down")
     void orderReadsDegradeGracefullyWhenUserServiceIsDown() throws Exception {
         OrderResponse created = createDefaultOrder();
@@ -355,11 +411,40 @@ class OrderFlowIntegrationTest extends IntegrationTestBase {
     }
 
     @Test
-    @DisplayName("orders-by-user validation fails with 503 when user service is down")
-    void ordersByUserIdFailsWhenUserServiceIsDown() throws Exception {
+    @DisplayName("get orders of an unknown user returns an empty page")
+    void getOrdersByUnknownUserReturnsEmptyPage() throws Exception {
+        createDefaultOrder();
+
+        mockMvc.perform(get("/api/orders/user/999").with(adminToken(9L)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.totalElements").value(0));
+    }
+
+    @Test
+    @DisplayName("orders of a user are served with degraded user info when the User Service is down")
+    void ordersByUserIdDegradeWhenUserServiceIsDown() throws Exception {
+        OrderResponse created = createDefaultOrder();
         stubUserServerError(1);
+        flushUserCache();
 
         mockMvc.perform(get("/api/orders/user/1").with(adminToken(9L)))
-                .andExpect(status().isServiceUnavailable());
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.totalElements").value(1))
+                .andExpect(jsonPath("$.content[0].id").value(created.id().intValue()))
+                .andExpect(jsonPath("$.content[0].user.id").value(1))
+                .andExpect(jsonPath("$.content[0].user.userInfoAvailable").value(false));
+    }
+
+    @Test
+    @DisplayName("orders of a user are served from the User Service cache on repeated reads")
+    void ordersByUserIdUseUserCache() throws Exception {
+        createDefaultOrder();
+        flushUserCache();
+        USER_SERVICE.resetRequests();
+
+        mockMvc.perform(get("/api/orders/user/1").with(adminToken(9L))).andExpect(status().isOk());
+        mockMvc.perform(get("/api/orders/user/1").with(adminToken(9L))).andExpect(status().isOk());
+
+        USER_SERVICE.verify(1, getRequestedFor(urlEqualTo("/api/users/1")));
     }
 }

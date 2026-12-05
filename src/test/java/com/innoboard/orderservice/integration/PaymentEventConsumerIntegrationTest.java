@@ -2,140 +2,173 @@ package com.innoboard.orderservice.integration;
 
 import com.innoboard.orderservice.domain.OrderEntity;
 import com.innoboard.orderservice.domain.OrderStatus;
-import com.innoboard.orderservice.kafka.PaymentCompletedEvent;
-import com.innoboard.orderservice.repository.OrderRepository;
-import java.math.BigDecimal;
-import java.time.Duration;
-import java.util.Properties;
-import java.util.function.Supplier;
-import org.apache.kafka.clients.producer.KafkaProducer;
-import org.apache.kafka.clients.producer.Producer;
-import org.apache.kafka.clients.producer.ProducerRecord;
-import org.apache.kafka.common.serialization.StringSerializer;
+import com.innoboard.orderservice.kafka.PaymentEventRejectedException;
+import org.apache.kafka.clients.consumer.ConsumerRecord;
+import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
-import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.test.context.DynamicPropertyRegistry;
-import org.springframework.test.context.DynamicPropertySource;
-import org.testcontainers.kafka.KafkaContainer;
+
+import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.awaitility.Awaitility.await;
+import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
 
+@DisplayName("Kafka consumer of payment events: retry and dead-letter policy")
 class PaymentEventConsumerIntegrationTest extends IntegrationTestBase {
 
-    private static final String PAYMENT_EVENTS_TOPIC = "payment-events";
+    private static final String DEAD_LETTER_EXCEPTION_HEADER = "kafka_dlt-exception-cause-fqcn";
 
-    static final KafkaContainer KAFKA = new KafkaContainer("apache/kafka:4.0.0");
-
-    static {
-        KAFKA.start();
+    private static String producerJson(Object orderId, String paymentId, String status) {
+        return ("{\"type\":\"PAYMENT_COMPLETED\",\"paymentId\":\"%s\",\"orderId\":\"%s\",\"userId\":1,"
+                + "\"status\":\"%s\",\"timestamp\":\"2026-11-21T12:00:00Z\",\"paymentAmount\":100.50}")
+                .formatted(paymentId, orderId, status);
     }
 
-    @DynamicPropertySource
-    static void kafkaProperties(DynamicPropertyRegistry registry) {
-        registry.add("spring.kafka.bootstrap-servers", KAFKA::getBootstrapServers);
+    private OrderStatus statusOf(Long orderId) {
+        return orderRepository.findById(orderId).orElseThrow().getStatus();
     }
 
-    @Autowired
-    private OrderRepository orderRepository;
+    private void assertDeadLetteredWithoutRetries(String key, String payload, Class<?> cause) {
+        ConsumerRecord<String, String> deadLetter = awaitDeadLetter(record -> payload.equals(record.value()));
+        assertThat(header(deadLetter, DEAD_LETTER_EXCEPTION_HEADER)).isEqualTo(cause.getName());
+        verify(paymentEventConsumer, times(1)).onMessage(payload);
+        assertThat(deadLettersFor(key)).extracting(ConsumerRecord::value).containsExactly(payload);
+    }
 
     @Test
+    @DisplayName("exact JSON of Payment Service with SUCCESS moves a NEW order to PAID")
     void successEventMarksNewOrderPaid() {
-        OrderEntity order = orderRepository.save(newOrder());
+        OrderEntity order = newOrder(1L);
+        String payload = producerJson(order.getId(), "pay-1", "SUCCESS");
 
-        publishEvent(new PaymentCompletedEvent(PaymentCompletedEvent.PAYMENT_COMPLETED, "payment-1",
-                order.getId().toString(), 1L, "SUCCESS", null, new BigDecimal("100.00")));
+        publishAndAwaitBarrier(order.getId().toString(), payload);
 
-        awaitEventApplied(() -> statusOf(order.getId()) == OrderStatus.PAID);
         assertThat(statusOf(order.getId())).isEqualTo(OrderStatus.PAID);
+        verify(paymentEventConsumer, times(1)).onMessage(payload);
+        assertOnlyBarrierDeadLettered(order.getId().toString());
     }
 
     @Test
-    void failedEventCancelsNewOrder() {
-        OrderEntity order = orderRepository.save(newOrder());
+    @DisplayName("exact JSON of Payment Service with FAILED moves a NEW order to PAYMENT_FAILED")
+    void failedEventMarksNewOrderPaymentFailed() {
+        OrderEntity order = newOrder(1L);
+        String payload = producerJson(order.getId(), "pay-2", "FAILED");
 
-        publishEvent(new PaymentCompletedEvent(PaymentCompletedEvent.PAYMENT_COMPLETED, "payment-2",
-                order.getId().toString(), 1L, "FAILED", null, new BigDecimal("200.00")));
+        publishAndAwaitBarrier(order.getId().toString(), payload);
 
-        awaitEventApplied(() -> statusOf(order.getId()) == OrderStatus.CANCELLED);
-        assertThat(statusOf(order.getId())).isEqualTo(OrderStatus.CANCELLED);
+        assertThat(statusOf(order.getId())).isEqualTo(OrderStatus.PAYMENT_FAILED);
+        verify(paymentEventConsumer, times(1)).onMessage(payload);
+        assertOnlyBarrierDeadLettered(order.getId().toString());
     }
 
     @Test
-    void eventForAlreadyPaidOrderIsIgnored() {
-        OrderEntity order = orderRepository.save(newOrder());
-        order.setStatus(OrderStatus.PAID);
-        orderRepository.save(order);
+    @DisplayName("duplicate and late events for an already processed order are skipped")
+    void eventsForProcessedOrderAreSkipped() {
+        OrderEntity order = newOrder(1L);
+        String first = producerJson(order.getId(), "pay-3", "SUCCESS");
+        String duplicate = producerJson(order.getId(), "pay-3", "SUCCESS");
+        String late = producerJson(order.getId(), "pay-4", "FAILED");
 
-        publishEvent(new PaymentCompletedEvent(PaymentCompletedEvent.PAYMENT_COMPLETED, "payment-3",
-                order.getId().toString(), 1L, "FAILED", null, new BigDecimal("200.00")));
+        publishPaymentEvent(order.getId().toString(), first);
+        publishPaymentEvent(order.getId().toString(), duplicate);
+        publishAndAwaitBarrier(order.getId().toString(), late);
 
-        sleepThreeSeconds();
         assertThat(statusOf(order.getId())).isEqualTo(OrderStatus.PAID);
+        verify(paymentEventConsumer, times(2)).onMessage(first);
+        verify(paymentEventConsumer, times(1)).onMessage(late);
+        assertOnlyBarrierDeadLettered(order.getId().toString());
     }
 
     @Test
-    void eventWithUnknownTypeIsIgnored() {
-        OrderEntity order = orderRepository.save(newOrder());
+    @DisplayName("malformed payload is dead-lettered without retries")
+    void malformedPayloadIsDeadLettered() {
+        String key = UUID.randomUUID().toString();
+        String payload = "{not-json";
 
-        publishEvent(new PaymentCompletedEvent("PAYMENT_CREATED", "payment-4",
-                order.getId().toString(), 1L, "SUCCESS", null, new BigDecimal("100.00")));
+        publishPaymentEvent(key, payload);
 
-        sleepThreeSeconds();
+        assertDeadLetteredWithoutRetries(key, payload, PaymentEventRejectedException.class);
+    }
+
+    @Test
+    @DisplayName("event with unknown type is dead-lettered without retries")
+    void unknownEventTypeIsDeadLettered() {
+        String key = UUID.randomUUID().toString();
+        OrderEntity order = newOrder(1L);
+        String payload = producerJson(order.getId(), "pay-5", "SUCCESS")
+                .replace("\"PAYMENT_COMPLETED\"", "\"PAYMENT_CREATED\"");
+
+        publishPaymentEvent(key, payload);
+
+        assertDeadLetteredWithoutRetries(key, payload, PaymentEventRejectedException.class);
         assertThat(statusOf(order.getId())).isEqualTo(OrderStatus.NEW);
     }
 
     @Test
-    void eventWithUnknownPaymentStatusIsIgnored() {
-        OrderEntity order = orderRepository.save(newOrder());
+    @DisplayName("event with invalid orderId is dead-lettered without retries")
+    void invalidOrderIdIsDeadLettered() {
+        String key = UUID.randomUUID().toString();
+        String payload = producerJson("not-a-number", "pay-6", "SUCCESS");
 
-        publishEvent(new PaymentCompletedEvent(PaymentCompletedEvent.PAYMENT_COMPLETED, "payment-5",
-                order.getId().toString(), 1L, "IN_PROGRESS", null, new BigDecimal("100.00")));
+        publishPaymentEvent(key, payload);
 
-        sleepThreeSeconds();
+        assertDeadLetteredWithoutRetries(key, payload, PaymentEventRejectedException.class);
+    }
+
+    @Test
+    @DisplayName("event for an unknown order is dead-lettered without retries")
+    void unknownOrderIsDeadLettered() {
+        String key = UUID.randomUUID().toString();
+        String payload = producerJson("999999999", "pay-7", "SUCCESS");
+
+        publishPaymentEvent(key, payload);
+
+        assertDeadLetteredWithoutRetries(key, payload, PaymentEventRejectedException.class);
+    }
+
+    @Test
+    @DisplayName("event with unknown payment status is dead-lettered and the order stays NEW")
+    void unknownStatusIsDeadLettered() {
+        String key = UUID.randomUUID().toString();
+        OrderEntity order = newOrder(1L);
+        String payload = producerJson(order.getId(), "pay-8", "IN_PROGRESS");
+
+        publishPaymentEvent(key, payload);
+
+        assertDeadLetteredWithoutRetries(key, payload, PaymentEventRejectedException.class);
         assertThat(statusOf(order.getId())).isEqualTo(OrderStatus.NEW);
     }
 
-    private void sleepThreeSeconds() {
-        try {
-            Thread.sleep(3000);
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-        }
+    @Test
+    @DisplayName("transient listener failure is retried and the event is then applied")
+    void transientFailureIsRetriedAndApplied() {
+        OrderEntity order = newOrder(1L);
+        String payload = producerJson(order.getId(), "pay-9", "SUCCESS");
+        doThrow(new IllegalStateException("db down")).doCallRealMethod()
+                .when(paymentEventConsumer).onMessage(payload);
+
+        publishAndAwaitBarrier(order.getId().toString(), payload);
+
+        assertThat(statusOf(order.getId())).isEqualTo(OrderStatus.PAID);
+        verify(paymentEventConsumer, times(2)).onMessage(payload);
+        assertOnlyBarrierDeadLettered(order.getId().toString());
     }
 
-    private OrderEntity newOrder() {
-        return OrderEntity.builder()
-                .userId(1L)
-                .status(OrderStatus.NEW)
-                .totalPrice(new BigDecimal("100.00"))
-                .build();
-    }
+    @Test
+    @DisplayName("persistent listener failure is retried three times and then dead-lettered")
+    void persistentFailureIsDeadLetteredAfterRetries() {
+        OrderEntity order = newOrder(1L);
+        String payload = producerJson(order.getId(), "pay-10", "SUCCESS");
+        doThrow(new IllegalStateException("db down")).when(paymentEventConsumer).onMessage(payload);
 
-    private OrderStatus statusOf(Long id) {
-        return orderRepository.findById(id).orElseThrow().getStatus();
-    }
+        publishPaymentEvent(order.getId().toString(), payload);
 
-    private void publishEvent(PaymentCompletedEvent event) {
-        Properties props = new Properties();
-        props.put("bootstrap.servers", KAFKA.getBootstrapServers());
-        props.put("key.serializer", StringSerializer.class.getName());
-        props.put("value.serializer", StringSerializer.class.getName());
-        try (Producer<String, String> producer = new KafkaProducer<>(props)) {
-            producer.send(new ProducerRecord<>(PAYMENT_EVENTS_TOPIC, event.orderId(),
-                    objectMapper.writeValueAsString(event))).get();
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            throw new IllegalStateException("Interrupted while publishing event", e);
-        } catch (Exception e) {
-            throw new IllegalStateException("Failed to publish event", e);
-        }
-    }
-
-    private void awaitEventApplied(Supplier<Boolean> condition) {
-        await()
-                .atMost(Duration.ofSeconds(45))
-                .pollInterval(Duration.ofMillis(500))
-                .until(condition::get);
+        ConsumerRecord<String, String> deadLetter = awaitDeadLetter(record -> payload.equals(record.value()));
+        assertThat(statusOf(order.getId())).isEqualTo(OrderStatus.NEW);
+        verify(paymentEventConsumer, times(4)).onMessage(payload);
+        assertThat(header(deadLetter, DEAD_LETTER_EXCEPTION_HEADER)).isEqualTo(IllegalStateException.class.getName());
+        assertThat(deadLettersFor(order.getId().toString())).extracting(ConsumerRecord::value)
+                .containsExactly(payload);
     }
 }

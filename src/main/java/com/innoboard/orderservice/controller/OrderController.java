@@ -4,7 +4,6 @@ import com.innoboard.orderservice.domain.OrderStatus;
 import com.innoboard.orderservice.dto.CreateOrderRequest;
 import com.innoboard.orderservice.dto.OrderResponse;
 import com.innoboard.orderservice.dto.UpdateOrderRequest;
-import com.innoboard.orderservice.security.CurrentUser;
 import com.innoboard.orderservice.service.OrderService;
 import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
@@ -34,17 +33,15 @@ import java.util.Set;
 public class OrderController {
 
     private final OrderService orderService;
-    private final CurrentUser currentUser;
 
     @PostMapping
     ResponseEntity<OrderResponse> create(@Valid @RequestBody CreateOrderRequest request) {
-        return ResponseEntity.status(HttpStatus.CREATED)
-                .body(orderService.create(currentUser.userId(), request));
+        return ResponseEntity.status(HttpStatus.CREATED).body(orderService.create(request));
     }
 
     @GetMapping("/{id}")
     ResponseEntity<OrderResponse> getById(@PathVariable Long id) {
-        return ResponseEntity.ok(orderService.getOrder(currentUser.userId(), currentUser.isAdmin(), id));
+        return ResponseEntity.ok(orderService.getOrder(id));
     }
 
     @GetMapping
@@ -53,8 +50,7 @@ public class OrderController {
             @RequestParam(name = "endDate", required = false) Instant endDate,
             @RequestParam(name = "status", required = false) Set<OrderStatus> statuses,
             @PageableDefault(size = 10, sort = "createdAt", direction = Sort.Direction.DESC) Pageable pageable) {
-        return ResponseEntity.ok(orderService.getAll(
-                startDate, endDate, statuses, pageable, currentUser.userId(), currentUser.isAdmin()));
+        return ResponseEntity.ok(orderService.getAll(startDate, endDate, statuses, pageable));
     }
 
     @GetMapping("/user/{userId}")
@@ -67,12 +63,12 @@ public class OrderController {
 
     @PutMapping("/{id}")
     ResponseEntity<OrderResponse> update(@PathVariable Long id, @Valid @RequestBody UpdateOrderRequest request) {
-        return ResponseEntity.ok(orderService.update(currentUser.userId(), currentUser.isAdmin(), id, request));
+        return ResponseEntity.ok(orderService.update(id, request));
     }
 
     @DeleteMapping("/{id}")
     ResponseEntity<Void> delete(@PathVariable Long id) {
-        orderService.delete(currentUser.userId(), currentUser.isAdmin(), id);
+        orderService.delete(id);
         return ResponseEntity.noContent().build();
     }
 }

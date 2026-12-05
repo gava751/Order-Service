@@ -4,6 +4,7 @@ import jakarta.servlet.http.HttpServletRequest;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.security.access.AccessDeniedException;
+import org.springframework.security.oauth2.server.resource.InvalidBearerTokenException;
 import org.springframework.data.core.PropertyReferenceException;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
@@ -40,12 +41,15 @@ public class GlobalExceptionHandler {
         return notFound(ex.getMessage(), request);
     }
 
+    @ExceptionHandler(ItemInUseException.class)
+    ResponseEntity<ErrorResponse> handleItemInUse(ItemInUseException ex, HttpServletRequest request) {
+        return conflict(ex.getMessage(), request);
+    }
+
     @ExceptionHandler(OrderNotModifiableException.class)
     ResponseEntity<ErrorResponse> handleOrderNotModifiable(OrderNotModifiableException ex,
                                                            HttpServletRequest request) {
-        return ResponseEntity
-                .status(HttpStatus.CONFLICT)
-                .body(ErrorResponse.of(HttpStatus.CONFLICT, ex.getMessage(), request.getRequestURI()));
+        return conflict(ex.getMessage(), request);
     }
 
     @ExceptionHandler(AccessDeniedException.class)
@@ -53,6 +57,15 @@ public class GlobalExceptionHandler {
         return ResponseEntity
                 .status(HttpStatus.FORBIDDEN)
                 .body(ErrorResponse.of(HttpStatus.FORBIDDEN, ex.getMessage(), request.getRequestURI()));
+    }
+
+    @ExceptionHandler(InvalidBearerTokenException.class)
+    ResponseEntity<ErrorResponse> handleInvalidBearerToken(InvalidBearerTokenException ex,
+                                                           HttpServletRequest request) {
+        return ResponseEntity
+                .status(HttpStatus.UNAUTHORIZED)
+                .body(ErrorResponse.of(HttpStatus.UNAUTHORIZED, "Invalid or missing token",
+                        request.getRequestURI()));
     }
 
     @ExceptionHandler(UserServiceUnavailableException.class)
@@ -156,6 +169,11 @@ public class GlobalExceptionHandler {
     private ResponseEntity<ErrorResponse> notFound(String message, HttpServletRequest request) {
         return ResponseEntity.status(HttpStatus.NOT_FOUND)
                 .body(ErrorResponse.of(HttpStatus.NOT_FOUND, message, request.getRequestURI()));
+    }
+
+    private ResponseEntity<ErrorResponse> conflict(String message, HttpServletRequest request) {
+        return ResponseEntity.status(HttpStatus.CONFLICT)
+                .body(ErrorResponse.of(HttpStatus.CONFLICT, message, request.getRequestURI()));
     }
 
     private ResponseEntity<ErrorResponse> badRequest(String message, HttpServletRequest request) {

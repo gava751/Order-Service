@@ -34,6 +34,9 @@ spring:
 
   kafka:
     bootstrap-servers: ${KAFKA_BOOTSTRAP_SERVERS:localhost:29092}
+    producer:
+      key-serializer: org.apache.kafka.common.serialization.StringSerializer
+      value-serializer: org.apache.kafka.common.serialization.StringSerializer
     consumer:
       group-id: order-service
       auto-offset-reset: earliest
@@ -56,6 +59,12 @@ app:
     user-url: ${USER_SERVICE_URL:http://localhost:8082}
     connect-timeout: ${USER_SERVICE_CONNECT_TIMEOUT:2s}
     read-timeout: ${USER_SERVICE_READ_TIMEOUT:5s}
+    circuit-breaker:
+      sliding-window-size: ${USER_SERVICE_CB_SLIDING_WINDOW_SIZE:10}
+      minimum-number-of-calls: ${USER_SERVICE_CB_MINIMUM_CALLS:5}
+      failure-rate-threshold: ${USER_SERVICE_CB_FAILURE_RATE_THRESHOLD:50}
+      wait-duration-in-open-state: ${USER_SERVICE_CB_WAIT_DURATION_IN_OPEN_STATE:10s}
+      permitted-number-of-calls-in-half-open-state: ${USER_SERVICE_CB_PERMITTED_HALF_OPEN_CALLS:3}
 
 management:
   endpoints:
